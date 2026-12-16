@@ -25,6 +25,12 @@
         </label>
 
         <label class="field">
+          <span class="label">Discovery URL (optional)</span>
+          <input id="discoveryUrl" type="url" spellcheck="false" placeholder="https://example.com/current-sink.txt" />
+          <span class="hint">Plain-text URL whose first line is the current sink base URL. Checked on sync and used before Sink URL when reachable.</span>
+        </label>
+
+        <label class="field">
           <span class="label">Ingest API key</span>
           <input id="apiKey" type="password" spellcheck="false" placeholder="value of INGEST_KEY in server/.env" />
           <span class="hint">Sent as <code>X-Ingest-Key</code>. Must match the server.</span>

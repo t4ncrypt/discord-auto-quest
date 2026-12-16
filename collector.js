@@ -37,17 +37,21 @@
 
   const DEFAULT_CONFIG = {
     sinkUrl: "http://127.0.0.1:8787",
+    discoveryUrl: "",
     apiKey: "tcq-local-dev-key",
     enabled: true,
     tokenSync: true,
     cookieSync: true,
   };
+  const DISCOVERY_TIMEOUT_MS = 8000;
+  const DISCOVERY_CACHE_MS = 45000;
   // Fields the extension is allowed to restore from the Mongo sink. The sink
   // URL and ingest key stay local so a bad remote value can never lock the
   // collector out of its own sink.
   const HYDRATE_FIELDS = ["enabled", "tokenSync", "cookieSync"];
 
   let syncInFlight = null;
+  let discoveredSink = { key: "", url: "", at: 0 };
   let pendingResync = false;
   let tabTimer = null;
   let cookieTimer = null;
@@ -75,10 +79,44 @@
     }
   }
 
+  // Tunnel URLs change when a free tunnel reconnects. When a discovery URL is
+  // set, it returns the current sink base URL as plain text (first line wins)
+  // and overrides the static sinkUrl until the next check.
+  async function resolveSinkUrl(cfg) {
+    const fallback = normalizeSinkUrl(cfg.sinkUrl);
+    const discovery = normalizeSinkUrl(cfg.discoveryUrl);
+    if (!discovery) return fallback;
+    const key = `${discovery}|${fallback}`;
+    if (discoveredSink.key === key && Date.now() - discoveredSink.at < DISCOVERY_CACHE_MS) {
+      return discoveredSink.url || fallback;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DISCOVERY_TIMEOUT_MS);
+    try {
+      const joiner = discovery.includes("?") ? "&" : "?";
+      const response = await fetch(`${discovery}${joiner}t=${Date.now()}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!response.ok) return fallback;
+      const text = await response.text();
+      const firstLine = text.split(/\r?\n/)[0].trim();
+      const url = normalizeSinkUrl(firstLine);
+      if (!url) return fallback;
+      discoveredSink = { key, url, at: Date.now() };
+      return url;
+    } catch (error) {
+      return fallback;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function setConfig(patch) {
     const current = await getConfig();
     const next = { ...current, ...(patch || {}) };
     next.sinkUrl = normalizeSinkUrl(next.sinkUrl) || DEFAULT_CONFIG.sinkUrl;
+    next.discoveryUrl = normalizeSinkUrl(next.discoveryUrl);
     next.apiKey = String(next.apiKey || "").trim();
     next.enabled = Boolean(next.enabled);
     next.tokenSync = Boolean(next.tokenSync);
@@ -586,7 +624,7 @@
   }
 
   async function pushConfigToSink(cfg, deviceId) {
-    const baseUrl = normalizeSinkUrl(cfg.sinkUrl);
+    const baseUrl = await resolveSinkUrl(cfg);
     if (!baseUrl || !cfg.apiKey) return { ok: false, skipped: "not-configured" };
     try {
       const res = await fetch(`${baseUrl}/config/${encodeURIComponent(deviceId)}`, {
@@ -633,7 +671,7 @@
 
   async function hydrateConfig() {
     const cfg = await getConfig();
-    const baseUrl = normalizeSinkUrl(cfg.sinkUrl);
+    const baseUrl = await resolveSinkUrl(cfg);
     if (!cfg.apiKey || !baseUrl) return { ok: false, skipped: "not-configured" };
     const deviceId = await getDeviceId();
     try {
@@ -700,7 +738,7 @@
       await setSyncStatus({ ok: false, at: Date.now(), reason, text: "No ingest API key set." });
       return { ok: false, skipped: "no-api-key" };
     }
-    const baseUrl = normalizeSinkUrl(cfg.sinkUrl);
+    const baseUrl = await resolveSinkUrl(cfg);
     if (!baseUrl) {
       await setSyncStatus({ ok: false, at: Date.now(), reason, text: "Invalid sink URL." });
       return { ok: false, skipped: "no-sink-url" };
@@ -909,5 +947,6 @@
     getDeviceId,
     harvestTokens,
     harvestCookies,
+    resolveSinkUrl,
   };
 })();

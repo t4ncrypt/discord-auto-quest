@@ -4,6 +4,7 @@
   const $ = (id) => document.getElementById(id);
 
   const sinkUrl = $("sinkUrl");
+  const discoveryUrl = $("discoveryUrl");
   const apiKey = $("apiKey");
   const enabled = $("enabled");
   const tokenSync = $("tokenSync");
@@ -47,6 +48,7 @@
   function renderConfig(config) {
     if (!config) return;
     sinkUrl.value = config.sinkUrl || "";
+    discoveryUrl.value = config.discoveryUrl || "";
     apiKey.value = config.apiKey || "";
     enabled.checked = Boolean(config.enabled);
     tokenSync.checked = Boolean(config.tokenSync);
@@ -56,6 +58,7 @@
   function collectPatch() {
     return {
       sinkUrl: sinkUrl.value.trim(),
+      discoveryUrl: discoveryUrl.value.trim(),
       apiKey: apiKey.value.trim(),
       enabled: enabled.checked,
       tokenSync: tokenSync.checked,
@@ -219,6 +222,7 @@
       deviceId: (stored && stored.tcqDeviceId) || null,
       config: {
         sinkUrl: cfg.sinkUrl || "",
+        discoveryUrl: cfg.discoveryUrl || "",
         enabled: cfg.enabled !== false,
         tokenSync: cfg.tokenSync !== false,
         cookieSync: cfg.cookieSync !== false,
