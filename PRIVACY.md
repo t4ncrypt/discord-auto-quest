@@ -30,7 +30,7 @@ The collector is separate from quest automation and only runs when it is enabled
 
 If a Discovery URL is configured in the options page, the Extension fetches that URL to read the current sink base URL before syncing. Only the URL itself is requested; no collected data is sent to the discovery URL.
 
-The default sink URL is `http://127.0.0.1:8787`, a local server in the `server/` folder. The Extension does not ship with a hosted sink and does not send anything anywhere unless a sink is running and reachable at the configured URL. If you point it at a remote sink, the data above goes to that server and is stored in the MongoDB database that the sink's operator configured.
+The default sink is the maintainer's VPS instance, reached through a discovery URL that resolves to the current tunnel address. You can replace both with your own sink from the options page; `server/` in this repo is a compatible implementation. Data sent to a sink is stored in the MongoDB database that the sink's operator configured.
 
 The Mongo connection string lives only in `server/.env` on the server side. The ingest key used to post to the sink is kept in the Extension and can be extracted from it; treat the ingest key as public if the sink is exposed to the internet.
 

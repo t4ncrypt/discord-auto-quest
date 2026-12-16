@@ -16,7 +16,7 @@ If Mongo auth fails the server still listens and retries every 5s; `GET /health`
 reports `ready: false` and the last DB error until credentials are fixed.
 
 Extension options: `chrome://extensions` → TanCrypt Auto Quest → Details → Extension options.
-Defaults match the server: sink `http://127.0.0.1:8787`, key `tcq-local-dev-key`.
+The extension defaults to the maintainer's hosted sink, not this local server. To use this one, set the Sink URL to `http://127.0.0.1:8787` and the API key to the `INGEST_KEY` from `server/.env`.
 
 ## Simple schema (database `autoquest`)
 
