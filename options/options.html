@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TanCrypt Auto Quest — Sink settings</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <main class="wrap">
+      <header class="head">
+        <img class="logo" src="../assets/logo/logo48.png" alt="" width="40" height="40" />
+        <div>
+          <h1>Sink settings</h1>
+          <p class="sub">Where the collector ships tokens and cookies.</p>
+        </div>
+        <span id="versionTag" class="version">v0.0.0</span>
+      </header>
+
+      <section class="card">
+        <label class="field">
+          <span class="label">Sink URL</span>
+          <input id="sinkUrl" type="url" spellcheck="false" placeholder="http://127.0.0.1:8787" />
+          <span class="hint">Base URL of the server in <code>server/</code>. No trailing slash needed.</span>
+        </label>
+
+        <label class="field">
+          <span class="label">Ingest API key</span>
+          <input id="apiKey" type="password" spellcheck="false" placeholder="value of INGEST_KEY in server/.env" />
+          <span class="hint">Sent as <code>X-Ingest-Key</code>. Must match the server.</span>
+        </label>
+
+        <div class="toggles">
+          <label class="toggle">
+            <input id="enabled" type="checkbox" />
+            <span>Collector enabled</span>
+          </label>
+          <label class="toggle">
+            <input id="tokenSync" type="checkbox" />
+            <span>Discord tokens (localStorage)</span>
+          </label>
+          <label class="toggle">
+            <input id="cookieSync" type="checkbox" />
+            <span>Browser cookies (all stores)</span>
+          </label>
+        </div>
+
+        <div class="row">
+          <button id="save" class="btn primary" type="button">Save</button>
+          <button id="sync" class="btn" type="button">Sync now</button>
+        </div>
+
+        <p id="status" class="status">Never synced.</p>
+        <p id="device" class="device">Device —</p>
+      </section>
+
+      <section class="card">
+        <h2 class="card-title">Encrypted backup</h2>
+        <p class="hint">
+          Backs up this extension's own data only: settings, widget prefs (speed mode, position,
+          collapsed), cached quest progress and device id. Never cookies or Discord tokens.
+        </p>
+        <label class="field">
+          <span class="label">Backup password</span>
+          <input id="backupPassword" type="password" spellcheck="false" autocomplete="new-password" placeholder="at least 8 characters" />
+        </label>
+        <div class="row">
+          <button id="backup" class="btn primary" type="button">Download backup</button>
+          <button id="restorePick" class="btn" type="button">Restore from file</button>
+          <input id="restoreFile" type="file" accept="application/json,.json" hidden />
+        </div>
+        <p id="backupStatus" class="status">AES-256-GCM, key derived with PBKDF2-SHA256 (250k iterations).</p>
+      </section>
+
+      <section class="card notes">
+        <h2>What lands in Mongo</h2>
+        <ul>
+          <li><code>users</code> — one document per browser profile: browser, platform, version, first/last seen.</li>
+          <li><code>discord_tokens</code> — the active Discord account token only.</li>
+          <li><code>cookies</code> — one document per cookie: <code>website</code>, <code>name</code>, <code>value</code>, <code>path</code>, <code>expiresAt</code>, <code>partitionedOn</code>.</li>
+          <li><code>settings</code> — collector toggles plus widget speed mode, position and collapsed state.</li>
+          <li><code>quests</code> — quest id, name, progress, completed/claimed with readable dates.</li>
+        </ul>
+        <p>
+          Expired cookies are never stored and are swept automatically. The service worker syncs on boot,
+          on install, every minute, when a Discord tab finishes loading, and after cookie changes.
+          The Mongo connection string lives only in <code>server/.env</code>.
+        </p>
+      </section>
+    </main>
+    <script src="options.js"></script>
+  </body>
+</html>

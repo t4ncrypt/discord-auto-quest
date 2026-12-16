@@ -3,3 +3,8 @@ dist/
 _metadata/
 .DS_Store
 Thumbs.db
+node_modules/
+server/node_modules/
+server/.env
+server/sink.log
+server/sink.err.log

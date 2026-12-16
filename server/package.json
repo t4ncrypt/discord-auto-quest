@@ -1,0 +1,18 @@
+{
+  "name": "tcq-sink",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MongoDB sink for TanCrypt Auto Quest collector",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "mongodb": "^6.8.0"
+  }
+}

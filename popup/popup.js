@@ -244,7 +244,7 @@
       status.dataset.status = quest.status || "queued";
 
       if (quest.completed || quest.status === "completed") {
-        status.textContent = "done";
+        status.textContent = quest.claimed ? "claimed" : "done";
       } else if (quest.status === "active" && Number(quest.target) > 0) {
         status.textContent = `${Math.floor(Number(quest.progress) || 0)}/${Math.floor(Number(quest.target))}`;
       } else if (quest.status === "unsupported") {

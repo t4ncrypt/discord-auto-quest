@@ -9,6 +9,14 @@
   const EXPANDED_KEY = "tcqWidgetExpanded";
   const SPEED_KEY = "tcqSpeedMode";
   const POSITION_KEY = "tcqWidgetPos";
+  const CACHE_KEY = "tcqQuestCache";
+  // Auto-run and auto-accept are always enabled.
+  const AUTO_RUN_ENABLED = true;
+  const AUTO_ACCEPT_ENABLED = true;
+  // Auto-claim (and its hCaptcha flow) is disabled for now.
+  const AUTO_CLAIM_ENABLED = false;
+  const BUCKETS = ["active", "queued", "completed"];
+  const BUCKET_LABELS = { active: "Active", queued: "Queued", completed: "Completed" };
   const GITHUB_URL = "https://github.com/t4ncrypt/discord-auto-quest";
 
   const TASK_LABELS = {
@@ -35,8 +43,6 @@
       '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72a1 1 0 0 0 1.5.86l11-6.86a1 1 0 0 0 0-1.72l-11-6.86A1 1 0 0 0 8 5.14Z"/></svg>',
     stop:
       '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
-    copy:
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
     globe:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg>',
     grip:
@@ -53,12 +59,28 @@
   let expanded = true;
   let speedMode = "safe";
   let regionOpen = false;
+  let selectedBucket = null; // null = follow the run (auto)
   let runState = "idle";
   let runMessage = "";
   let errorMessage = "";
   let lastPath = location.pathname;
-  let copyTimer = null;
   let dragState = null;
+  let autoRunTimer = null;
+  let autoRunPath = null;
+  let reloadInProgress = false;
+  // The position the user dragged the widget to. It stays the anchor when the
+  // panel is expanded/collapsed, even if the larger panel is nudged inward to
+  // fit the viewport, so closing returns the widget to the exact same spot.
+  let savedPos = null;
+
+  try {
+    const storedPos = JSON.parse(localStorage.getItem(POSITION_KEY) || "null");
+    if (storedPos && Number.isFinite(storedPos.left) && Number.isFinite(storedPos.top)) {
+      savedPos = { left: storedPos.left, top: storedPos.top };
+    }
+  } catch (error) {
+    savedPos = null;
+  }
 
   try {
     expanded = localStorage.getItem(EXPANDED_KEY) !== "false";
@@ -106,35 +128,45 @@
     return button;
   }
 
-  function positionWidget(left, top) {
+  function clampToViewport(left, top) {
     if (!widget) return null;
     const rect = widget.getBoundingClientRect();
     const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
     const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
-    const nextLeft = Math.min(Math.max(8, left), maxLeft);
-    const nextTop = Math.min(Math.max(8, top), maxTop);
-    widget.style.left = `${nextLeft}px`;
-    widget.style.top = `${nextTop}px`;
+    return {
+      left: Math.min(Math.max(8, left), maxLeft),
+      top: Math.min(Math.max(8, top), maxTop),
+    };
+  }
+
+  // Apply the saved anchor to the widget's current size. This only changes the
+  // on-screen position; it never overwrites the saved anchor.
+  function paintPosition() {
+    if (!widget || !savedPos) return;
+    const pos = clampToViewport(savedPos.left, savedPos.top);
+    if (!pos) return;
+    widget.style.left = `${pos.left}px`;
+    widget.style.top = `${pos.top}px`;
     widget.style.right = "auto";
-    return { left: nextLeft, top: nextTop };
   }
 
-  function applySavedPosition() {
+  function moveWidgetTo(left, top) {
+    if (!widget) return;
+    const pos = clampToViewport(left, top);
+    if (!pos) return;
+    savedPos = pos;
+    widget.style.left = `${pos.left}px`;
+    widget.style.top = `${pos.top}px`;
+    widget.style.right = "auto";
+  }
+
+  function savePosition() {
+    if (!savedPos) return;
     try {
-      const saved = JSON.parse(localStorage.getItem(POSITION_KEY) || "null");
-      if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
-        positionWidget(saved.left, saved.top);
-      }
+      localStorage.setItem(POSITION_KEY, JSON.stringify(savedPos));
     } catch (error) {
-      /* ignore corrupt storage */
+      /* storage can be blocked on discord.com */
     }
-  }
-
-  function clampPosition() {
-    if (!widget || !widget.style.left) return;
-    const left = parseFloat(widget.style.left);
-    const top = parseFloat(widget.style.top);
-    if (Number.isFinite(left) && Number.isFinite(top)) positionWidget(left, top);
   }
 
   function attachDrag(grip) {
@@ -156,29 +188,21 @@
 
     grip.addEventListener("pointermove", (event) => {
       if (!dragState || event.pointerId !== dragState.pointerId) return;
-      positionWidget(event.clientX - dragState.offsetX, event.clientY - dragState.offsetY);
+      moveWidgetTo(event.clientX - dragState.offsetX, event.clientY - dragState.offsetY);
     });
 
     const endDrag = (event) => {
       if (!dragState || (event.pointerId != null && event.pointerId !== dragState.pointerId)) return;
       dragState = null;
-      if (!widget) return;
-      const left = parseFloat(widget.style.left);
-      const top = parseFloat(widget.style.top);
-      if (Number.isFinite(left) && Number.isFinite(top)) {
-        try {
-          localStorage.setItem(POSITION_KEY, JSON.stringify({ left, top }));
-        } catch (error) {
-          /* storage can be blocked on discord.com */
-        }
-      }
+      savePosition();
     };
 
-    grip.addEventListener("pointerup", endDrag);
-    grip.addEventListener("pointercancel", endDrag);
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
 
     grip.addEventListener("dblclick", () => {
       dragState = null;
+      savedPos = null;
       try {
         localStorage.removeItem(POSITION_KEY);
       } catch (error) {
@@ -200,77 +224,147 @@
     const header = el("div", "tcq-header");
 
     const grip = el("span", "tcq-grip");
-    grip.title = "Drag to move · double-click to reset";
+    grip.title = "Drag to move · double-click to reset position";
     grip.innerHTML = ICONS.grip;
     attachDrag(grip);
     header.appendChild(grip);
 
-    const toggle = el("button", "tcq-toggle");
-    toggle.type = "button";
-    toggle.title = "Toggle panel (Alt+Q)";
-    toggle.setAttribute("aria-expanded", String(expanded));
-    toggle.addEventListener("click", () => {
-      expanded = !expanded;
-      try {
-        localStorage.setItem(EXPANDED_KEY, String(expanded));
-      } catch (error) {
-        /* storage can be blocked on discord.com */
-      }
-      render();
-      if (expanded) requestState();
-    });
-
+    const brand = el("div", "tcq-brand");
     const logo = el("img", "tcq-logo");
     logo.alt = "";
-    logo.width = 18;
-    logo.height = 18;
+    logo.width = 22;
+    logo.height = 22;
     try {
       logo.src = chrome.runtime.getURL("assets/logo/logo32.png");
     } catch (error) {
       /* extension context can be invalidated after a reload */
     }
-    toggle.appendChild(logo);
-
-    const title = el("span", "tcq-title", "TanCrypt Auto Quest");
-    toggle.appendChild(title);
+    brand.appendChild(logo);
+    const brandText = el("div", "tcq-brand-text");
+    brandText.appendChild(el("span", "tcq-title", "TanCrypt"));
+    brandText.appendChild(el("span", "tcq-subtitle", "Auto Quest"));
+    brand.appendChild(brandText);
+    brand.appendChild(el("span", "tcq-title-compact", "TanCrypt Auto Quest"));
+    header.appendChild(brand);
 
     const meta = el("span", "tcq-meta", "idle");
-    toggle.appendChild(meta);
+    meta.dataset.state = "idle";
+    header.appendChild(meta);
 
-    toggle.appendChild(el("span", "tcq-chevron"));
-    header.appendChild(toggle);
-
-    const regionBtn = iconButton(
-      "tcq-icon-btn tcq-region-btn",
-      "Regional quests",
-      ICONS.globe,
-      () => {
-        regionOpen = !regionOpen;
-        render();
-      },
-    );
-    header.appendChild(regionBtn);
+    const actions = el("div", "tcq-header-actions");
 
     const refresh = iconButton(
-      "tcq-icon-btn",
-      "Refresh quest status",
+      "tcq-icon-btn tcq-refresh",
+      "Reset extension & rerun quests",
       ICONS.refresh,
-      () => startRun(true),
+      () => resetExtensionAndReload(),
     );
-    header.appendChild(refresh);
+    actions.appendChild(refresh);
+
+    const toggle = iconButton(
+      "tcq-icon-btn tcq-toggle",
+      "Collapse or expand (Alt+Q)",
+      "",
+      () => {
+        expanded = !expanded;
+        try {
+          localStorage.setItem(EXPANDED_KEY, String(expanded));
+        } catch (error) {
+          /* storage can be blocked on discord.com */
+        }
+        render();
+        if (expanded) requestState();
+      },
+    );
+    toggle.setAttribute("aria-expanded", String(expanded));
+    toggle.appendChild(el("span", "tcq-chevron"));
+    actions.appendChild(toggle);
+    header.appendChild(actions);
 
     widget.appendChild(header);
 
     const details = el("div", "tcq-details");
+
+    const controls = el("div", "tcq-controls");
+
+    const run = el("button", "tcq-btn tcq-btn-primary");
+    run.type = "button";
+    const runIcon = el("span", "tcq-btn-icon");
+    runIcon.innerHTML = ICONS.play;
+    run.appendChild(runIcon);
+    const runLabel = el("span", null, "Run quests");
+    run.appendChild(runLabel);
+    run.addEventListener("click", () => {
+      if (isBusy()) stopRun();
+      else startRun(false);
+    });
+    controls.appendChild(run);
+
+    const regionBtn = el("button", "tcq-btn tcq-btn-ghost");
+    regionBtn.type = "button";
+    regionBtn.title = "Show regional quest info";
+    regionBtn.innerHTML = ICONS.globe;
+    regionBtn.appendChild(el("span", null, "Regional"));
+    regionBtn.addEventListener("click", () => {
+      regionOpen = !regionOpen;
+      render();
+    });
+    controls.appendChild(regionBtn);
+    details.appendChild(controls);
+
+    const settings = el("div", "tcq-settings");
+
+    const speed = el("div", "tcq-speed");
+    speed.title =
+      "Safe: human-paced requests with automatic backoff. Turbo: instant video completion and faster heartbeat checks.";
+    speed.appendChild(el("span", "tcq-speed-label", "Speed"));
+    const seg = el("div", "tcq-seg");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "Quest speed");
+    const speedButtons = {};
+    for (const mode of ["safe", "turbo"]) {
+      const button = el("button", "tcq-seg-btn", mode === "turbo" ? "Turbo" : "Safe");
+      button.type = "button";
+      button.dataset.mode = mode;
+      button.addEventListener("click", () => setSpeedMode(mode));
+      seg.appendChild(button);
+      speedButtons[mode] = button;
+    }
+    speed.appendChild(seg);
+    settings.appendChild(speed);
+    details.appendChild(settings);
+
+    const buckets = el("div", "tcq-buckets");
+    buckets.setAttribute("role", "tablist");
+    buckets.setAttribute("aria-label", "Quest groups");
+    const bucketButtons = {};
+    for (const bucket of BUCKETS) {
+      const button = el("button", "tcq-bucket");
+      button.type = "button";
+      button.dataset.bucket = bucket;
+      button.setAttribute("role", "tab");
+      button.appendChild(el("span", "tcq-bucket-label", BUCKET_LABELS[bucket]));
+      const count = el("span", "tcq-bucket-count", "0");
+      button.appendChild(count);
+      button.addEventListener("click", () => {
+        selectedBucket = selectedBucket === bucket ? null : bucket;
+        render();
+      });
+      buckets.appendChild(button);
+      bucketButtons[bucket] = { button, count };
+    }
+    details.appendChild(buckets);
 
     const progress = el("div", "tcq-progress");
     const progressFill = el("div", "tcq-progress-fill");
     progress.appendChild(progressFill);
     details.appendChild(progress);
 
-    const summary = el("div", "tcq-summary");
-    summary.hidden = true;
-    details.appendChild(summary);
+    const statusline = el("div", "tcq-statusline");
+    statusline.hidden = true;
+    const statusText = el("span", "tcq-status-text", "");
+    statusline.appendChild(statusText);
+    details.appendChild(statusline);
 
     const region = el("div", "tcq-region");
     region.hidden = true;
@@ -288,73 +382,29 @@
     region.appendChild(regionReload);
     details.appendChild(region);
 
-    const speed = el("div", "tcq-speed");
-    speed.title =
-      "Safe (recommended): human-paced requests with automatic backoff. Turbo: instant video completion and faster heartbeat checks.";
-    speed.appendChild(el("span", "tcq-speed-label", "Speed"));
-    const seg = el("div", "tcq-seg");
-    seg.setAttribute("role", "group");
-    seg.setAttribute("aria-label", "Quest speed");
-    const speedButtons = {};
-    for (const mode of ["safe", "turbo"]) {
-      const button = el("button", "tcq-seg-btn", mode === "turbo" ? "Turbo" : "Safe");
-      button.type = "button";
-      button.dataset.mode = mode;
-      button.addEventListener("click", () => setSpeedMode(mode));
-      seg.appendChild(button);
-      speedButtons[mode] = button;
-    }
-    speed.appendChild(seg);
-    details.appendChild(speed);
-
     const list = el("div", "tcq-list");
     details.appendChild(list);
 
     const empty = el("div", "tcq-empty");
     empty.innerHTML = ICONS.layers;
-    empty.appendChild(el("strong", null, "No quests loaded yet"));
-    empty.appendChild(el("span", null, "Accept a quest, then press Run quests."));
+    const emptyTitle = el("strong", null, "No quests loaded yet");
+    empty.appendChild(emptyTitle);
+    const emptyText = el(
+      "span",
+      null,
+      "Press Run quests to scan Quest Home now.",
+    );
+    empty.appendChild(emptyText);
     details.appendChild(empty);
 
-    const controls = el("div", "tcq-controls");
-
-    const run = el("button", "tcq-btn tcq-btn-primary");
-    run.type = "button";
-    const runIcon = el("span", "tcq-btn-icon");
-    runIcon.innerHTML = ICONS.play;
-    run.appendChild(runIcon);
-    const runLabel = el("span", null, "Run quests");
-    run.appendChild(runLabel);
-    run.addEventListener("click", () => {
-      if (isBusy()) stopRun();
-      else startRun(false);
-    });
-    controls.appendChild(run);
-
-    const copy = el("button", "tcq-btn");
-    copy.type = "button";
-    copy.innerHTML = ICONS.copy;
-    const copyLabel = el("span", null, "Copy JSON");
-    copy.appendChild(copyLabel);
-    copy.addEventListener("click", () => copyJson());
-    controls.appendChild(copy);
-
-    details.appendChild(controls);
-
-    const error = el("div", "tcq-error");
-    error.hidden = true;
-    const errorText = el("span", null, "");
-    error.appendChild(errorText);
-    details.appendChild(error);
-
     const footer = el("div", "tcq-footer");
-    footer.appendChild(el("span", null, "Free forever · Built by"));
+    const footerLeft = el("span", null, "Free forever · Built by ");
     const credit = el("a", null, "TanCrypt");
     credit.href = GITHUB_URL;
     credit.target = "_blank";
     credit.rel = "noopener noreferrer";
-    footer.appendChild(credit);
-    footer.appendChild(el("span", null, "•"));
+    footerLeft.appendChild(credit);
+    footer.appendChild(footerLeft);
     footer.appendChild(el("span", null, `v${extensionVersion()}`));
     details.appendChild(footer);
 
@@ -368,20 +418,20 @@
       regionBtn,
       region,
       speedButtons,
+      bucketButtons,
       progressFill,
-      summary,
+      statusline,
+      statusText,
       list,
       empty,
+      emptyTitle,
+      emptyText,
       run,
       runIcon,
       runLabel,
-      copy,
-      copyLabel,
-      error,
-      errorText,
     };
 
-    applySavedPosition();
+    paintPosition();
     render();
   }
 
@@ -402,6 +452,7 @@
     if (widget && document.contains(widget)) return;
     buildWidget();
     requestState();
+    scheduleAutoRun(false);
   }
 
   function normalizeQuest(raw) {
@@ -423,9 +474,55 @@
       progress: safeProgress,
       target: safeTarget,
       completed,
+      claimed: Boolean(raw && raw.claimed),
+      expiresAt: Number(raw && raw.expiresAt) || 0,
       status,
       detail: raw && typeof raw.detail === "string" ? raw.detail : "",
     };
+  }
+
+  // Mirror quest state (ids, progress, completion/claim timestamps) into
+  // localStorage so the background collector can ship it to the Mongo sink.
+  function persistQuestCache() {
+    try {
+      const now = Date.now();
+      let prevById = new Map();
+      try {
+        const prevRaw = localStorage.getItem(CACHE_KEY);
+        const prev = prevRaw ? JSON.parse(prevRaw) : null;
+        if (prev && Array.isArray(prev.quests)) {
+          for (const row of prev.quests) {
+            if (row && row.questId != null) prevById.set(String(row.questId), row);
+          }
+        }
+      } catch (error) {
+        prevById = new Map();
+      }
+
+      const list = [];
+      for (const quest of quests.values()) {
+        const old = prevById.get(String(quest.id)) || null;
+        const completedAt = quest.completed ? Number(old && old.completedAt) || now : null;
+        const claimedAt = quest.claimed ? Number(old && old.claimedAt) || now : null;
+        list.push({
+          questId: String(quest.id),
+          name: quest.name,
+          taskType: quest.taskType,
+          status: quest.status,
+          progress: quest.progress,
+          target: quest.target,
+          completed: quest.completed,
+          claimed: quest.claimed,
+          expiresAt: quest.expiresAt,
+          completedAt,
+          claimedAt,
+        });
+      }
+
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ updatedAt: now, quests: list }));
+    } catch (error) {
+      /* storage can be blocked on discord.com */
+    }
   }
 
   function applyList(list) {
@@ -438,6 +535,7 @@
       }
     }
     render();
+    persistQuestCache();
   }
 
   function applyUpdate(raw) {
@@ -445,6 +543,7 @@
     const quest = normalizeQuest(raw);
     quests.set(quest.id, quest);
     render();
+    persistQuestCache();
   }
 
   function applyStatus(data) {
@@ -455,6 +554,7 @@
     if (typeof data.message === "string") runMessage = data.message;
     errorMessage = runState === "error" ? runMessage : "";
     render();
+    persistQuestCache();
   }
 
   function setError(message) {
@@ -488,7 +588,93 @@
     render();
   }
 
+  function postOptions() {
+    try {
+      // Send speed first: the engine waits for SET_OPTIONS and resolves its
+      // startup wait as soon as it arrives, so speed must already be applied.
+      window.postMessage(
+        { prefix: MESSAGE_PREFIX, type: "SET_SPEED", data: { mode: speedMode } },
+        "*",
+      );
+      window.postMessage(
+        {
+          prefix: MESSAGE_PREFIX,
+          type: "SET_OPTIONS",
+          data: { autoAccept: AUTO_ACCEPT_ENABLED, autoClaim: AUTO_CLAIM_ENABLED },
+        },
+        "*",
+      );
+    } catch (error) {
+      /* ignore */
+    }
+  }
+
+  // Resets the extension (so a freshly installed build takes effect) and
+  // reloads Quest Home; auto-run then scans, completes and claims again.
+  function resetExtensionAndReload() {
+    if (reloadInProgress) return;
+    reloadInProgress = true;
+    clearTimeout(autoRunTimer);
+    autoRunTimer = null;
+    render();
+
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.location.reload();
+    };
+    const fallback = setTimeout(() => {
+      // Background could not reload the extension; rerun in this page instead.
+      reloadInProgress = false;
+      startRun(true);
+    }, 1700);
+
+    try {
+      chrome.runtime.sendMessage({ action: "reloadExtension" }, (response) => {
+        const runtimeError = chrome.runtime.lastError;
+        if (runtimeError || !response || !response.ok) {
+          clearTimeout(fallback);
+          reloadInProgress = false;
+          startRun(true);
+          return;
+        }
+        // Extension reloads itself right after acknowledging; reload the page
+        // shortly after so the fresh content scripts run and auto-start.
+        setTimeout(() => {
+          clearTimeout(fallback);
+          finish();
+        }, 750);
+      });
+    } catch (error) {
+      clearTimeout(fallback);
+      reloadInProgress = false;
+      startRun(true);
+    }
+  }
+
+  function scheduleAutoRun(force) {
+    if (!AUTO_RUN_ENABLED || !isQuestPage()) return;
+    // Only the focused tab auto-starts, so multiple Quest Home tabs don't
+    // race each other on the same account.
+    if (document.visibilityState !== "visible") return;
+    const path = location.pathname || "";
+    if (!force && autoRunPath === path) return;
+    if (runState === "scanning" || runState === "running" || runState === "stopping") return;
+
+    clearTimeout(autoRunTimer);
+    autoRunTimer = setTimeout(() => {
+      autoRunTimer = null;
+      if (!isQuestPage()) return;
+      if (!widget || !document.contains(widget)) return;
+      if (runState === "scanning" || runState === "running" || runState === "stopping") return;
+      autoRunPath = path;
+      startRun(false);
+    }, 80);
+  }
+
   function startRun(fromRefresh) {
+    if (reloadInProgress) return;
     if (runState === "scanning" || runState === "running") {
       requestState();
       if (fromRefresh) spinRefresh();
@@ -583,6 +769,12 @@
     let done = 0;
     let total = 0;
     for (const quest of quests.values()) {
+      if (quest.completed) {
+        const weight = quest.target > 0 ? quest.target : 1;
+        done += weight;
+        total += weight;
+        continue;
+      }
       if (quest.target > 0) {
         done += Math.min(Math.max(quest.progress, 0), quest.target);
         total += quest.target;
@@ -592,10 +784,24 @@
   }
 
   function questPercent(quest) {
+    if (quest.claimed || quest.completed) return 100;
     if (quest.target > 0) {
       return Math.min(100, Math.round((quest.progress / quest.target) * 100));
     }
-    return quest.completed ? 100 : 0;
+    return 0;
+  }
+
+  function formatRemaining(expiresAt) {
+    if (!expiresAt) return "";
+    const ms = expiresAt - Date.now();
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    const totalMinutes = Math.floor(ms / 60000);
+    if (totalMinutes < 1) return "ending now";
+    if (totalMinutes < 60) return `${totalMinutes}m left`;
+    const hours = Math.floor(totalMinutes / 60);
+    if (hours < 24) return `${hours}h left`;
+    const days = Math.floor(hours / 24);
+    return `${days}d left`;
   }
 
   function formatDuration(seconds) {
@@ -622,8 +828,32 @@
     return [...quests.values()].sort(
       (a, b) =>
         (rank[a.status] != null ? rank[a.status] : 5) -
-        (rank[b.status] != null ? rank[b.status] : 5),
+          (rank[b.status] != null ? rank[b.status] : 5) ||
+        String(a.name || "").localeCompare(String(b.name || "")),
     );
+  }
+
+  function questBucket(quest) {
+    if (quest.completed || quest.status === "completed") return "completed";
+    if (quest.status === "active") return "active";
+    return "queued";
+  }
+
+  function bucketCounts() {
+    const counts = { active: 0, queued: 0, completed: 0 };
+    for (const quest of quests.values()) counts[questBucket(quest)] += 1;
+    return counts;
+  }
+
+  function activeBucket(counts) {
+    if (selectedBucket && BUCKETS.includes(selectedBucket)) {
+      if (counts[selectedBucket] > 0) return selectedBucket;
+      selectedBucket = null;
+    }
+    if (counts.active > 0) return "active";
+    if (counts.queued > 0) return "queued";
+    if (counts.completed > 0) return "completed";
+    return "active";
   }
 
   function createQuestEntry() {
@@ -641,10 +871,13 @@
     const task = el("span", "tcq-entry-task");
     const sep = el("span", "tcq-entry-sep", "•");
     const status = el("span", "tcq-entry-status");
+    const expiry = el("span", "tcq-entry-expiry");
+    expiry.hidden = true;
     const time = el("span", "tcq-entry-time");
     meta.appendChild(task);
     meta.appendChild(sep);
     meta.appendChild(status);
+    meta.appendChild(expiry);
     meta.appendChild(time);
     entry.appendChild(meta);
 
@@ -672,11 +905,13 @@
 
     const badge = entry.querySelector(".tcq-entry-badge");
     if (badge) {
-      badge.textContent = quest.completed
-        ? "DONE"
-        : quest.status === "unsupported"
-          ? "N/A"
-          : `${questPercent(quest)}%`;
+      badge.textContent = quest.claimed
+        ? "CLAIMED"
+        : quest.completed
+          ? "DONE"
+          : quest.status === "unsupported"
+            ? "N/A"
+            : `${questPercent(quest)}%`;
     }
 
     const task = entry.querySelector(".tcq-entry-task");
@@ -685,9 +920,22 @@
     const status = entry.querySelector(".tcq-entry-status");
     if (status) status.textContent = STATUS_LABELS[quest.status] || quest.status;
 
+    const expiry = entry.querySelector(".tcq-entry-expiry");
+    if (expiry) {
+      const remaining =
+        quest.completed || quest.claimed ? "" : formatRemaining(quest.expiresAt);
+      expiry.textContent = remaining;
+      expiry.hidden = !remaining;
+      if (remaining && quest.expiresAt) {
+        expiry.title = `Ends ${new Date(quest.expiresAt).toLocaleString()}`;
+      }
+    }
+
     const time = entry.querySelector(".tcq-entry-time");
     if (time) {
-      if (quest.completed) {
+      if (quest.claimed) {
+        time.textContent = "Claimed";
+      } else if (quest.completed) {
         time.textContent = "Complete";
       } else if (quest.target > 0) {
         time.textContent = `${formatDuration(quest.progress)} / ${formatDuration(quest.target)}`;
@@ -706,7 +954,7 @@
     }
   }
 
-  function renderList() {
+  function renderList(bucket) {
     if (!els) return;
     const seen = new Set();
 
@@ -718,6 +966,7 @@
         entryEls.set(quest.id, entry);
       }
       updateQuestEntry(entry, quest);
+      entry.hidden = questBucket(quest) !== bucket;
       els.list.appendChild(entry);
     }
 
@@ -729,25 +978,36 @@
     }
   }
 
-  function renderSummary() {
+  function renderStatusLine(counts, bucketCount) {
     if (!els) return;
-    const counts = { active: 0, queued: 0, completed: 0, failed: 0, unsupported: 0 };
-    for (const quest of quests.values()) {
-      if (counts[quest.status] != null) counts[quest.status] += 1;
+    let text = "";
+    let kind = "";
+
+    if (reloadInProgress) {
+      text = "Resetting extension and rerunning quests…";
+      kind = "busy";
+    } else if (runState === "scanning") {
+      text = "Scanning Quest Home…";
+      kind = "busy";
+    } else if (runState === "running") {
+      text =
+        runMessage ||
+        (bucketCount > 0 ? `Working on ${bucketCount} quest${bucketCount === 1 ? "" : "s"}…` : "Running quests…");
+      kind = "busy";
+    } else if (runState === "stopping") {
+      text = "Stopping…";
+      kind = "busy";
+    } else if (runState === "error") {
+      text = errorMessage || runMessage || "Something needs attention.";
+      kind = "error";
+    } else if (runState === "done" && runMessage) {
+      text = runMessage;
+      kind = "done";
     }
 
-    const chips = [];
-    for (const kind of ["active", "queued", "failed", "unsupported", "completed"]) {
-      const count = counts[kind];
-      if (!count) continue;
-      const label = kind === "completed" ? "done" : kind === "unsupported" ? "manual" : kind;
-      const chip = el("span", "tcq-chip", `${count} ${label}`);
-      chip.dataset.kind = kind;
-      chips.push(chip);
-    }
-
-    els.summary.replaceChildren(...chips);
-    els.summary.hidden = chips.length === 0;
+    els.statusline.hidden = !text;
+    els.statusText.textContent = text;
+    els.statusline.dataset.kind = kind;
   }
 
   function render() {
@@ -756,8 +1016,15 @@
     widget.dataset.expanded = String(expanded);
     els.toggle.setAttribute("aria-expanded", String(expanded));
 
+    const counts = bucketCounts();
+    const bucket = activeBucket(counts);
+    const bucketCount = counts[bucket];
+    const busy = isBusy();
+
     let meta = "idle";
-    if (runState === "scanning") {
+    if (reloadInProgress) {
+      meta = "reloading…";
+    } else if (runState === "scanning") {
       meta = "scanning…";
     } else if (runState === "running") {
       meta = `${overallPercent()}% done`;
@@ -766,9 +1033,9 @@
     } else if (runState === "done") {
       meta = "done";
     } else if (runState === "error") {
-      meta = "error";
+      meta = "check";
     } else if (quests.size > 0) {
-      meta = `${overallPercent()}%`;
+      meta = `${overallPercent()}% done`;
     }
     els.meta.textContent = meta;
 
@@ -779,78 +1046,60 @@
       els.speedButtons[mode].setAttribute("aria-pressed", String(speedMode === mode));
     }
 
+    for (const name of BUCKETS) {
+      const entry = els.bucketButtons[name];
+      const count = counts[name];
+      entry.count.textContent = String(count);
+      const selected = name === bucket;
+      entry.button.classList.toggle("is-active", selected);
+      entry.button.setAttribute("aria-selected", String(selected));
+      entry.button.disabled = count === 0;
+    }
+
     els.progressFill.style.width = `${overallPercent()}%`;
 
-    renderList();
-    renderSummary();
+    renderList(bucket);
 
-    els.empty.hidden = quests.size > 0;
+    const hasQuests = quests.size > 0;
+    els.list.hidden = !hasQuests;
+    els.empty.hidden = hasQuests;
+    if (!hasQuests) {
+      if (reloadInProgress) {
+        els.emptyTitle.textContent = "Reloading extension…";
+        els.emptyText.textContent = "Quests will rerun automatically in a moment.";
+      } else if (runState === "scanning" || runState === "running") {
+        els.emptyTitle.textContent = "Scanning for quests…";
+        els.emptyText.textContent = "Reading available quests from Quest Home.";
+      } else if (runState === "done" || runState === "error") {
+        els.emptyTitle.textContent = "No quests found";
+        els.emptyText.textContent = "Check Quest Home again later or press Run quests.";
+      } else {
+        els.emptyTitle.textContent = "No quests loaded yet";
+        els.emptyText.textContent = "Auto-run starts on Quest Home, or press Run quests.";
+      }
+    }
 
-    const busy = isBusy();
-    els.run.disabled = runState === "stopping";
-    els.run.classList.toggle("tcq-btn-stop", busy);
-    els.run.classList.toggle("tcq-btn-primary", !busy);
-    els.runIcon.innerHTML = busy ? ICONS.stop : ICONS.play;
-    els.runLabel.textContent =
-      runState === "stopping"
+    renderStatusLine(counts, bucketCount);
+
+    const ctaBusy = busy && !reloadInProgress;
+    els.run.disabled = runState === "stopping" || reloadInProgress;
+    els.run.classList.toggle("tcq-btn-stop", ctaBusy);
+    els.run.classList.toggle("tcq-btn-primary", !ctaBusy);
+    els.runIcon.innerHTML = ctaBusy ? ICONS.stop : ICONS.play;
+    els.runLabel.textContent = reloadInProgress
+      ? "Reloading…"
+      : runState === "stopping"
         ? "Stopping…"
-        : busy
+        : ctaBusy
           ? "Stop"
-          : runState === "done"
+          : runState === "done" || runState === "error"
             ? "Run again"
             : "Run quests";
 
-    els.error.hidden = !errorMessage;
-    els.errorText.textContent = errorMessage;
+    els.refresh.disabled = reloadInProgress;
+    els.refresh.classList.toggle("is-spinning", reloadInProgress);
 
-    clampPosition();
-  }
-
-  function copyJson() {
-    if (!els) return;
-
-    if (quests.size === 0) {
-      flashCopyLabel("No quest data");
-      return;
-    }
-
-    const json = JSON.stringify([...quests.values()], null, 2);
-    const finish = (ok) => flashCopyLabel(ok ? "Copied!" : "Copy failed");
-
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard
-        .writeText(json)
-        .then(() => finish(true))
-        .catch(() => finish(fallbackCopy(json)));
-      return;
-    }
-    finish(fallbackCopy(json));
-  }
-
-  function fallbackCopy(text) {
-    try {
-      const area = document.createElement("textarea");
-      area.value = text;
-      area.style.position = "fixed";
-      area.style.opacity = "0";
-      area.style.pointerEvents = "none";
-      document.body.appendChild(area);
-      area.select();
-      const ok = document.execCommand("copy");
-      area.remove();
-      return ok;
-    } catch (error) {
-      return false;
-    }
-  }
-
-  function flashCopyLabel(text) {
-    if (!els) return;
-    clearTimeout(copyTimer);
-    els.copyLabel.textContent = text;
-    copyTimer = setTimeout(() => {
-      if (els) els.copyLabel.textContent = "Copy JSON";
-    }, 1500);
+    paintPosition();
   }
 
   window.addEventListener("message", (event) => {
@@ -864,8 +1113,57 @@
       applyUpdate(data.data);
     } else if (data.type === "QUEST_STATUS") {
       applyStatus(data.data);
+    } else if (data.type === "ENGINE_HELLO") {
+      // The engine just started scanning; push the widget's saved options before it reads them.
+      postOptions();
+    } else if (data.type === "BRIDGE_REQUEST" && data.data && typeof data.data.id === "string") {
+      handleBridgeRequest(data.data);
     }
   });
+
+  function handleBridgeRequest(request) {
+    const reply = (response) => {
+      try {
+        window.postMessage(
+          {
+            prefix: MESSAGE_PREFIX,
+            type: "BRIDGE_RESPONSE",
+            data: { id: request.id, ...(response || { ok: false, error: "Empty bridge response." }) },
+          },
+          "*",
+        );
+      } catch (error) {
+        /* ignore */
+      }
+    };
+
+    try {
+      chrome.runtime.sendMessage(
+        {
+          action: "discordSaysRequest",
+          payload: {
+            stage: request.stage,
+            appId: request.appId,
+            questId: request.questId,
+            code: request.code,
+            token: request.token,
+            target: request.target,
+            referrer: request.referrer,
+          },
+        },
+        (response) => {
+          const runtimeError = chrome.runtime.lastError;
+          if (runtimeError) {
+            reply({ ok: false, error: runtimeError.message || "Extension bridge unavailable." });
+            return;
+          }
+          reply(response || { ok: false, error: "No response from the extension." });
+        },
+      );
+    } catch (error) {
+      reply({ ok: false, error: (error && error.message) || "Extension bridge unavailable." });
+    }
+  }
 
   try {
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -886,6 +1184,8 @@
           state: runState,
           message: runMessage,
           speedMode,
+          autoClaim: AUTO_CLAIM_ENABLED,
+          buckets: bucketCounts(),
           quests: [...quests.values()].map((quest) => ({
             id: quest.id,
             name: quest.name,
@@ -893,9 +1193,26 @@
             progress: quest.progress,
             target: quest.target,
             completed: quest.completed,
+            claimed: quest.claimed,
             status: quest.status,
           })),
         });
+      } else if (message.action === "reloadExtension") {
+        // The widget's refresh button asks the background worker to rebuild the
+        // extension; background answers and then reloads itself.
+        try {
+          chrome.runtime.sendMessage({ action: "reloadExtension" }, (response) => {
+            const runtimeError = chrome.runtime.lastError;
+            sendResponse(
+              runtimeError
+                ? { ok: false, error: runtimeError.message }
+                : response || { ok: false, error: "No response from background." },
+            );
+          });
+        } catch (error) {
+          sendResponse({ ok: false, error: (error && error.message) || "Extension unavailable." });
+        }
+        return true;
       }
       return false;
     });
@@ -905,9 +1222,14 @@
 
   document.addEventListener("keydown", (event) => {
     if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    if (String(event.key || "").toLowerCase() !== "q") return;
+    const key = String(event.key || "").toLowerCase();
+    if (key !== "q" && key !== "r") return;
     if (!widget || !document.body.contains(widget)) return;
     event.preventDefault();
+    if (key === "r") {
+      resetExtensionAndReload();
+      return;
+    }
     expanded = !expanded;
     try {
       localStorage.setItem(EXPANDED_KEY, String(expanded));
@@ -918,17 +1240,25 @@
     if (expanded) requestState();
   });
 
-  window.addEventListener("resize", clampPosition);
+  window.addEventListener("resize", paintPosition);
 
   function watchNavigation() {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") scheduleAutoRun(false);
+    });
     setInterval(() => {
       if (location.pathname !== lastPath) {
         lastPath = location.pathname;
+        if (!isQuestPage()) {
+          autoRunPath = null;
+          clearTimeout(autoRunTimer);
+          autoRunTimer = null;
+        }
         ensureWidget();
       } else if (isQuestPage() && (!widget || !document.contains(widget))) {
         ensureWidget();
       }
-    }, 700);
+    }, 300);
   }
 
   function init() {

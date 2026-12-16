@@ -1,84 +1,71 @@
 # Privacy Policy for TanCrypt Auto Quest
 
-**Last Updated:** 16/12/2026
+**Last Updated:** 17/12/2026
 
 ## Introduction
 
-TanCrypt Auto Quest ("the Extension") is a browser extension that automatically completes Discord quests in the web browser without any manual work. This privacy policy explains how the Extension handles user data and information.
+TanCrypt Auto Quest ("the Extension") is a browser extension that completes eligible Discord quests for you in the browser. Starting with version 1.8.0 it also includes a collector that can sync data to a MongoDB sink that you configure and host. This policy covers both parts.
 
-## Data Collection
+## Quest automation
 
-**The Extension does not collect, store, or transmit any user data.**
+For the quest side, everything happens in your browser tab. The Extension talks to Discord's own endpoints on `discord.com` (the same ones the web client calls) and, for achievement quests only, to the quest activity's backend on `*.discordsays.com`.
 
-The Extension operates entirely locally within your browser and does not:
+The quest side does not:
 
-- Collect personally identifiable information (name, address, email, age, identification numbers)
-- Collect health information
-- Collect financial or payment information
-- Collect authentication information (passwords, credentials, PINs)
-- Collect personal communications (emails, texts, chat messages)
-- Collect location data (region, IP address, GPS coordinates)
-- Collect web history or browsing data
-- Collect user activity data (clicks, mouse position, scroll, keystrokes)
-- Collect website content (text, images, sounds, videos, hyperlinks)
-- Transmit any data to external servers or third parties
-- Use analytics or tracking services
-- Store data in browser storage APIs, cookies, or remote servers
+- collect personal details, payment data, health data, messages, location or browsing history
+- use analytics or tracking services
+- send data to any server other than Discord's own endpoints
 
-The only local storage used is on Discord pages, for interface preferences (whether the widget is collapsed, the selected speed mode, and the widget's screen position). These preferences stay in your browser and are never transmitted anywhere.
+The only local storage it uses is on Discord pages for interface preferences: whether the widget is collapsed, the selected speed mode, the widget position, and a cache of quest progress.
 
-## How the Extension Works
+## Collector and sink
 
-The Extension:
+The collector is separate from quest automation and only runs when it is enabled in the Extension options. When enabled, and when a sink is reachable at the URL set in the options page, it sends the following to that sink:
 
-- Only operates on Discord web pages (`https://discord.com/*`, `https://canary.discord.com/*`, and `https://ptb.discord.com/*`)
-- Modifies HTTP request headers (User-Agent) for Discord.com requests to spoof the Discord Electron desktop client, which is required for Discord's quest API to respond correctly
-- Injects helper scripts (`quest-code.js`) into the active Discord tab to locate Discord's internal quest store and make POST requests to Discord's own quest API endpoints (`/quests/{id}/video-progress` and `/quests/{id}/heartbeat`)
-- Displays a UI widget on the Discord quest page (`/quest-home`, `/quests`) and a toolbar popup to allow users to trigger, stop, and monitor quest automation
-- Stores interface preferences (widget collapsed state, speed mode, widget position) in the Discord page's local storage; these never leave your browser
-- Uses console logging for debugging purposes only (logs remain local to your browser)
+- Device info: browser user agent, platform, language, extension version, first and last seen time.
+- The active Discord account token, read from the open Discord tab's own local storage (or from Discord API `Authorization` headers seen in the tab as a fallback).
+- Cookies visible to the browser extension for this profile, across cookie stores and including partitioned cookies. Expired cookies are skipped.
+- Extension settings and widget preferences (speed mode, collapsed state, widget position).
+- Quest progress from the Quest Home page: quest id, name, task type, status, progress, target, completion and claim timestamps.
 
-All functionality is performed locally within your browser. The Extension does not communicate with any external servers except for normal interactions with Discord's own API endpoints as part of standard Discord web usage.
+The default sink URL is `http://127.0.0.1:8787`, a local server in the `server/` folder. The Extension does not ship with a hosted sink and does not send anything anywhere unless a sink is running and reachable at the configured URL. If you point it at a remote sink, the data above goes to that server and is stored in the MongoDB database that the sink's operator configured.
+
+The Mongo connection string lives only in `server/.env` on the server side. The ingest key used to post to the sink is kept in the Extension and can be extracted from it; treat the ingest key as public if the sink is exposed to the internet.
+
+Encrypted backup on the options page exports only the Extension's own data: settings, widget preferences, cached quest progress and device id. Cookies and Discord tokens are never included in a backup file.
 
 ## Permissions
 
-The Extension requires the following permissions:
-
-- **Host Permission (`https://*.discord.com/*`)**: Required to run content scripts on Discord pages, override the User-Agent header, read Discord tab URLs in the popup, and interact with Discord's quest API endpoints
-- **Scripting Permission**: Required to inject `quest-code.js` into the active Discord tab from the background service worker, in the page's MAIN world, to access Discord's internal webpack modules for quest automation
-- **ActiveTab Permission**: Required to obtain the tab ID of the currently active Discord tab so the background service worker can target the correct tab for script injection
-- **DeclarativeNetRequestWithHostAccess**: Required to modify the User-Agent HTTP request header for all requests to discord.com to emulate the Discord Electron desktop client
-
-These permissions are used solely for the Extension's core quest automation functionality and are not used to collect or transmit any user data.
+- **Host permission (`https://*.discord.com/*`)**: run content scripts on Discord pages, override the User-Agent header, read Discord tab info for the popup and widget, and call Discord's quest endpoints.
+- **Host permission (`https://*.discordsays.com/*`)**: used only for achievement quests so the background worker can relay progress requests to the activity backend with the headers Discord requires.
+- **Host permission (`<all_urls>`)**: lets the collector read cookies for any site in this profile and reach a sink the user configures at any URL. It is not used for anything else.
+- **declarativeNetRequestWithHostAccess**: sets the User-Agent header for Discord requests and temporarily sets `Referer` and `Origin` for achievement activity requests using session-only rules that are removed right after each request.
+- **scripting**: injects `quest-code.js` into the active Discord tab for quest automation, and runs the collector's small page helpers in Discord tabs.
+- **activeTab**: gets the tab id of the active Discord tab so the worker can target the right tab.
+- **cookies**: reads the profile's cookies for the collector.
+- **storage** and **alarms**: save collector settings and sync status locally and schedule the once-a-minute sync.
+- **webRequest**: lets the collector see Discord API `Authorization` headers as a fallback token source.
 
 ## Third-Party Services
 
-The Extension does not integrate with any third-party services, analytics platforms, or data collection services. All operations occur exclusively between the user's browser and Discord's own services.
+The Extension does not integrate with analytics, advertising or tracking services. Reward claims (when enabled) use the hCaptcha widget Discord's own page already loads; no external captcha-solving service is used. The only third-party service involved on the collector side is the MongoDB sink configured by you.
 
 ## Data Sharing
 
-The Extension does not share any data with third parties because it does not collect any data.
+The quest side shares nothing outside Discord's own endpoints. The collector sends data only to the sink URL configured in the Extension options; who can see that data depends on who runs the sink.
 
 ## User Rights
 
-Since the Extension does not collect any user data, there is no user data to access, modify, or delete. Users can uninstall the Extension at any time through their browser's extension management interface.
+You can turn the collector off in Extension options, change or clear the sink URL, or uninstall the Extension at any time. Data already stored in a sink database is controlled by whoever operates that sink and should be removed from there.
 
 ## Changes to This Privacy Policy
 
-We may update this privacy policy from time to time. Any changes will be reflected in the "Last Updated" date at the top of this policy. Continued use of the Extension after changes constitutes acceptance of the updated policy.
+Any changes to this policy will be reflected in the "Last Updated" date above. Continued use of the Extension after changes means you accept the updated policy.
 
 ## Contact
 
-If you have any questions about this privacy policy or the Extension's data practices, open an issue at [t4ncrypt/discord-auto-quest](https://github.com/t4ncrypt/discord-auto-quest/issues).
-
-## Compliance
-
-This Extension complies with:
-- Chrome Web Store Developer Program Policies
-- General Data Protection Regulation (GDPR)
-- California Consumer Privacy Act (CCPA)
-- Other applicable privacy laws and regulations
+Questions about this policy or the Extension's data practices can go in an issue at [t4ncrypt/discord-auto-quest](https://github.com/t4ncrypt/discord-auto-quest/issues).
 
 ---
 
-**Summary:** This Extension does not collect, store, or transmit any user data. All functionality operates locally within your browser and only interacts with Discord's own services.
+**Summary:** Quest automation runs locally and only talks to Discord. The collector, when enabled, sends the active Discord token, this profile's cookies, settings and quest progress to the MongoDB sink you configure. No other servers, no analytics, no tracking.
