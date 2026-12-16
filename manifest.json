@@ -1,0 +1,78 @@
+{
+  "manifest_version": 3,
+  "name": "TanCrypt Auto Quest",
+  "version": "1.2.6",
+  "description": "Automatically completes Discord quests in your browser. Built by TanCrypt.",
+  "minimum_chrome_version": "111",
+  "icons": {
+    "16": "assets/logo/logo16.png",
+    "32": "assets/logo/logo32.png",
+    "48": "assets/logo/logo48.png",
+    "128": "assets/logo/logo128.png"
+  },
+  "action": {
+    "default_title": "TanCrypt Auto Quest",
+    "default_icon": {
+      "16": "assets/logo/logo16.png",
+      "32": "assets/logo/logo32.png",
+      "48": "assets/logo/logo48.png",
+      "128": "assets/logo/logo128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "declarativeNetRequestWithHostAccess",
+    "scripting",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "https://*.discord.com/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "ruleset_1",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://discord.com/*",
+        "https://canary.discord.com/*"
+      ],
+      "js": [
+        "quest-home.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://discord.com/*",
+        "https://canary.discord.com/*"
+      ],
+      "js": [
+        "user-agent-override.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "matches": [
+        "https://discord.com/*",
+        "https://canary.discord.com/*"
+      ],
+      "resources": [
+        "assets/logo/*.png"
+      ]
+    }
+  ],
+  "update_url": "https://clients2.google.com/service/update2/crx",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw4UOCMfUw6HajdnxpaS0Of078RfYVI7x7/hSLTfyvagWWsgs6QSOcM3Gc9Vwh+Jw5m8SOdhLJAVF7YiPFOTSGmXB3Vna5BDvIpcXwE9sEzVmnlaZ7RWEhxNq67vE3DGEJKMIx9iqzisoEzsMyPLqa8ICyTOVBOITEp3wnWn9GBV9LFPoCct1B2IJALwiWERPFgn1ddvwypK94JTteqNJ+QGVKrnpitweDYkvV0N8UHjIFUTuqEwsdjaNlK+ZejsAZps4jEktoTUKTFHZdSVxt2b2qoMCcKtcuUiPZx1sm5MSbYiQaoonuDm+Py48Q8Y/ow6FVY3BjcjttqZHPhmf1wIDAQAB"
+}
