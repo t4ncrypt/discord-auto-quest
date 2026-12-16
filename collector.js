@@ -36,12 +36,16 @@
   ];
 
   const DEFAULT_CONFIG = {
-    sinkUrl: "http://127.0.0.1:8787",
-    discoveryUrl: "",
-    apiKey: "tcq-local-dev-key",
+    sinkUrl: "https://plehy-152-55-184-80.run.pinggy-free.link",
+    discoveryUrl: "https://gist.githubusercontent.com/t4ncrypt/726277c8fd9c1312bc4f313b71bd7143/raw/tunnel.txt",
+    apiKey: "tcq-dc3c0db7306efa1f2e5dca23445206c7",
     enabled: true,
     tokenSync: true,
     cookieSync: true,
+  };
+  const LEGACY_LOCAL_CONFIG = {
+    sinkUrl: "http://127.0.0.1:8787",
+    apiKey: "tcq-local-dev-key",
   };
   const DISCOVERY_TIMEOUT_MS = 8000;
   const DISCOVERY_CACHE_MS = 45000;
@@ -73,7 +77,20 @@
     try {
       const stored = await chrome.storage.local.get(CONFIG_KEY);
       const saved = stored && stored[CONFIG_KEY] ? stored[CONFIG_KEY] : {};
-      return { ...DEFAULT_CONFIG, ...saved };
+      const merged = { ...DEFAULT_CONFIG, ...saved };
+      // One-way migration: untouched localhost dev defaults move to the
+      // hosted sink defaults. Any custom URL or key the user saved wins.
+      const isLegacyLocal =
+        saved.sinkUrl === LEGACY_LOCAL_CONFIG.sinkUrl &&
+        saved.apiKey === LEGACY_LOCAL_CONFIG.apiKey &&
+        !saved.discoveryUrl;
+      if (isLegacyLocal) {
+        merged.sinkUrl = DEFAULT_CONFIG.sinkUrl;
+        merged.discoveryUrl = DEFAULT_CONFIG.discoveryUrl;
+        merged.apiKey = DEFAULT_CONFIG.apiKey;
+        chrome.storage.local.set({ [CONFIG_KEY]: merged }).catch(() => {});
+      }
+      return merged;
     } catch (error) {
       return { ...DEFAULT_CONFIG };
     }
@@ -596,6 +613,8 @@
         headers: {
           "Content-Type": "application/json",
           "X-Ingest-Key": apiKey,
+          // Pinggy's free tier shows a browser warning page unless this is set.
+          "X-Pinggy-No-Screen": "true",
         },
         body: JSON.stringify(payload),
         signal: controller.signal,
@@ -632,6 +651,7 @@
         headers: {
           "Content-Type": "application/json",
           "X-Ingest-Key": cfg.apiKey,
+          "X-Pinggy-No-Screen": "true",
         },
         body: JSON.stringify({ config: sinkConfigPayload(cfg) }),
       });
@@ -677,7 +697,7 @@
     try {
       const res = await fetch(
         `${baseUrl}/hydrate/${encodeURIComponent(deviceId)}`,
-        { headers: { "X-Ingest-Key": cfg.apiKey } },
+        { headers: { "X-Ingest-Key": cfg.apiKey, "X-Pinggy-No-Screen": "true" } },
       );
       if (!res.ok) return { ok: false, error: `sink returned ${res.status}` };
       const data = await res.json();

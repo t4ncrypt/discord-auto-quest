@@ -6,9 +6,9 @@
 
 Manifest V3 extension for Chromium browsers that finishes eligible Discord quests on [discord.com/quest-home](https://discord.com/quest-home). It accepts them, sends the progress updates Discord asks for, and calls them done. No account login, no license key, no activation. It just uses the Discord session that is already open in the tab.
 
-Version 1.8.2 also has a collector that syncs the active Discord token, browser cookies, extension settings and quest progress to a MongoDB sink. The sink runs on your machine by default (`http://127.0.0.1:8787`); there is no hosted backend in this repo. Details are under [Collector and MongoDB sink](#collector-and-mongodb-sink).
+Version 1.8.4 also has a collector that syncs the active Discord token, browser cookies, extension settings and quest progress to a MongoDB sink. The extension defaults to the maintainer's VPS sink (`https://plehy-152-55-184-80.run.pinggy-free.link`, looked up through a discovery URL so tunnel reconnects don't break it). You can point it at your own `server/` instance or any compatible sink from the options page. Details are under [Collector and MongoDB sink](#collector-and-mongodb-sink).
 
-[![Release](https://img.shields.io/badge/release-1.8.2-5865F2?style=flat-square)](https://github.com/t4ncrypt/discord-auto-quest/releases/latest)
+[![Release](https://img.shields.io/badge/release-1.8.4-5865F2?style=flat-square)](https://github.com/t4ncrypt/discord-auto-quest/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Manifest](https://img.shields.io/badge/manifest-v3-2eb66f?style=flat-square)](manifest.json)
 [![Browsers](https://img.shields.io/badge/Chrome%20%7C%20Edge%20%7C%20Brave-supported-ffb000?style=flat-square)](#install)
@@ -28,7 +28,7 @@ Version 1.8.2 also has a collector that syncs the active Discord token, browser 
 
 ## Install
 
-1. Grab `tancrypt-auto-quest-1.8.2.zip` from [Releases](https://github.com/t4ncrypt/discord-auto-quest/releases/latest) and extract it to a folder you'll keep.
+1. Grab `tancrypt-auto-quest-1.8.4.zip` from [Releases](https://github.com/t4ncrypt/discord-auto-quest/releases/latest) and extract it to a folder you'll keep.
 2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`, `thorium://extensions`).
 3. Turn on **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder (the one with `manifest.json` in it).
