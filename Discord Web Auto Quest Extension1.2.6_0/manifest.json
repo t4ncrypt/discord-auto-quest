@@ -1,0 +1,48 @@
+{
+   "action": {
+      "default_icon": {
+         "128": "assets/Logo/logo128.png",
+         "16": "assets/Logo/logo16.png",
+         "32": "assets/Logo/logo32.png",
+         "48": "assets/Logo/logo48.png"
+      }
+   },
+   "background": {
+      "service_worker": "background.js"
+   },
+   "content_scripts": [ {
+      "js": [ "quest-home.js" ],
+      "matches": [ "https://discord.com/*", "https://canary.discord.com/*" ],
+      "run_at": "document_idle"
+   }, {
+      "js": [ "user-agent-override.js" ],
+      "matches": [ "https://discord.com/*", "https://canary.discord.com/*" ],
+      "run_at": "document_start",
+      "world": "MAIN"
+   } ],
+   "declarative_net_request": {
+      "rule_resources": [ {
+         "enabled": true,
+         "id": "ruleset_1",
+         "path": "rules.json"
+      } ]
+   },
+   "description": "Automatically complete Discord quests without do any manual work {CREDIT BY TanCrypt}",
+   "host_permissions": [ "https://*.discord.com/*" ],
+   "icons": {
+      "128": "assets/Logo/logo128.png",
+      "16": "assets/Logo/logo16.png",
+      "32": "assets/Logo/logo32.png",
+      "48": "assets/Logo/logo48.png"
+   },
+   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw4UOCMfUw6HajdnxpaS0Of078RfYVI7x7/hSLTfyvagWWsgs6QSOcM3Gc9Vwh+Jw5m8SOdhLJAVF7YiPFOTSGmXB3Vna5BDvIpcXwE9sEzVmnlaZ7RWEhxNq67vE3DGEJKMIx9iqzisoEzsMyPLqa8ICyTOVBOITEp3wnWn9GBV9LFPoCct1B2IJALwiWERPFgn1ddvwypK94JTteqNJ+QGVKrnpitweDYkvV0N8UHjIFUTuqEwsdjaNlK+ZejsAZps4jEktoTUKTFHZdSVxt2b2qoMCcKtcuUiPZx1sm5MSbYiQaoonuDm+Py48Q8Y/ow6FVY3BjcjttqZHPhmf1wIDAQAB",
+   "manifest_version": 3,
+   "name": "Discord Web Auto Quest Extension",
+   "permissions": [ "declarativeNetRequestWithHostAccess", "scripting", "activeTab" ],
+   "update_url": "https://clients2.google.com/service/update2/crx",
+   "version": "1.2.6",
+   "web_accessible_resources": [ {
+      "matches": [ "https://discord.com/*", "https://canary.discord.com/*" ],
+      "resources": [ "assets/Logo/*.png" ]
+   } ]
+}
