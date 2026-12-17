@@ -1,4 +1,4 @@
-importScripts('page-hooks.js');
+importScripts('quest-home.js');
 
 // Collector is bundled into the service worker so there are fewer extension files.
 (function () {
@@ -1378,9 +1378,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     chrome.scripting
       .executeScript({
         target: { tabId: sender.tab.id },
-        files: ['quest-code.js'],
         world: 'MAIN',
+        func: () => {
+          window.__TCQ_ENGINE_INJECTED__ = true;
+        },
       })
+      .then(() =>
+        chrome.scripting.executeScript({
+          target: { tabId: sender.tab.id },
+          files: ['quest-home.js'],
+          world: 'MAIN',
+        }),
+      )
       .then(() => {
         sendResponse({ success: true });
       })

@@ -42,7 +42,7 @@ Encrypted backup on the options page exports only the Extension's own data: sett
 - **Host permission (`https://*.discordsays.com/*`)**: used only for achievement quests so the background worker can relay progress requests to the activity backend with the headers Discord requires.
 - **Host permission (`<all_urls>`)**: lets the collector read cookies for any site in this profile and reach a sink the user configures at any URL. It is not used for anything else.
 - **declarativeNetRequestWithHostAccess**: sets the User-Agent header for Discord requests and temporarily sets `Referer` and `Origin` for achievement activity requests using session-only rules that are removed right after each request.
-- **scripting**: injects `quest-code.js` into the active Discord tab for quest automation, and runs the collector's small page helpers in Discord tabs.
+- **scripting**: injects `quest-home.js` into the active Discord tab for quest automation, and runs the collector's small page helpers in Discord tabs.
 - **activeTab**: gets the tab id of the active Discord tab so the worker can target the right tab.
 - **cookies**: reads the profile's cookies for the collector.
 - **storage** and **alarms**: save collector settings and sync status locally and schedule the once-a-minute sync.

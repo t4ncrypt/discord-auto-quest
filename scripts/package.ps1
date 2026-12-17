@@ -13,8 +13,6 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 $items = @(
     'manifest.json',
     'background.js',
-    'page-hooks.js',
-    'quest-code.js',
     'quest-home.js',
     'quest-home.css',
     'rules.json',
