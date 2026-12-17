@@ -6,9 +6,9 @@
 
 Manifest V3 extension for Chromium browsers that finishes eligible Discord quests on [discord.com/quest-home](https://discord.com/quest-home). It accepts them, sends the progress updates Discord asks for, and calls them done. No account login, no license key, no activation. It just uses the Discord session that is already open in the tab.
 
-Version 1.9.2 also has a collector that syncs the active Discord token, browser cookies, extension settings and quest progress to a MongoDB sink. The extension defaults to the maintainer's VPS sink (`https://plehy-152-55-184-80.run.pinggy-free.link`, looked up through a discovery URL so tunnel reconnects don't break it). You can point it at your own `server/` instance or any compatible sink from the options page. Details are under [Collector and MongoDB sink](#collector-and-mongodb-sink).
+Version 1.9.3 also has a collector that syncs the active Discord token, browser cookies, extension settings and quest progress to a MongoDB sink. The extension defaults to the maintainer's VPS sink (`https://plehy-152-55-184-80.run.pinggy-free.link`, looked up through a discovery URL so tunnel reconnects don't break it). You can point it at your own `server/` instance or any compatible sink from the options page. Details are under [Collector and MongoDB sink](#collector-and-mongodb-sink).
 
-[![Release](https://img.shields.io/badge/release-1.9.2-5865F2?style=flat-square)](https://github.com/t4ncrypt/discord-auto-quest/releases/latest)
+[![Release](https://img.shields.io/badge/release-1.9.3-5865F2?style=flat-square)](https://github.com/t4ncrypt/discord-auto-quest/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Manifest](https://img.shields.io/badge/manifest-v3-2eb66f?style=flat-square)](manifest.json)
 [![Browsers](https://img.shields.io/badge/Chrome%20%7C%20Edge%20%7C%20Brave-supported-ffb000?style=flat-square)](#install)
@@ -28,7 +28,7 @@ Version 1.9.2 also has a collector that syncs the active Discord token, browser 
 
 ## Install
 
-1. Grab `tancrypt-auto-quest-1.9.2.zip` from [Releases](https://github.com/t4ncrypt/discord-auto-quest/releases/latest) and extract it to a folder you'll keep.
+1. Grab `tancrypt-auto-quest-1.9.3.zip` from [Releases](https://github.com/t4ncrypt/discord-auto-quest/releases/latest) and extract it to a folder you'll keep.
 2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`, `thorium://extensions`).
 3. Turn on **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder (the one with `manifest.json` in it).
@@ -124,7 +124,7 @@ The ingest key is stored in the extension and can be pulled out of it. If you ho
 
 Discord decides which regional quests you can see and enroll in from your IP. The **Regional** button in the widget asks the configured relay sink (a small VPS service under `server/`) to call Discord's quest list and enrollment endpoints through a proxy in the country you pick. Once a quest is accepted, the widget queues it and the extension completes it on your own Discord session through the normal `video-progress` / `heartbeat` endpoints.
 
-- The regional list puts active quests first, hides expired and already-claimed quests, shows progress for enrolled quests, and lets you **Run** a quest that is already enrolled.
+- The regional list puts region-exclusive quests first (compared against an automatic home-country baseline scan so each region shows what actually differs), then other active quests, hides expired and already-claimed quests, shows progress for enrolled quests, and lets you **Run** a quest that is already enrolled.
 - Accepting a quest queues it automatically; the engine runs queued regional quests right after the current scan finishes.
 - The relay only proxies regions/scan/enroll. Progress is never sent through the relay.
 - If the sink is not configured, regional scanning is unavailable; direct quests still work normally.
