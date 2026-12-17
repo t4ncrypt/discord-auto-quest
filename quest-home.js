@@ -68,6 +68,10 @@
       '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg>',
     layers:
       '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>',
+    search:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>',
+    close:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   };
 
   const quests = new Map();
@@ -77,7 +81,10 @@
   let els = null;
   let expanded = true;
   let speedMode = "safe";
-  let regionOpen = false;
+  let regionMenuOpen = false;
+  let regionPanelOpen = false;
+  let regionSearch = "";
+  let regionMenuSig = "";
   let regional = loadRegionalCache();
   const regionalBusy = { regions: false, scan: false, enrollId: "" };
   let regionalStatus = { kind: "", text: "" };
@@ -543,15 +550,12 @@
       return;
     }
     regionalBusy.regions = true;
-    setRegionalStatus("busy", "Loading the country list from the regional relay…");
+    setRegionalStatus("busy", "Loading...");
     if (els) render();
     sendRegional("/regional/regions", {}, (response) => {
       regionalBusy.regions = false;
       if (!response || !response.ok) {
-        setRegionalStatus(
-          "error",
-          (response && response.error) || "Could not load the regional country list.",
-        );
+        setRegionalStatus("error", (response && response.error) || "Could not load countries.");
         if (els) render();
         return;
       }
@@ -569,12 +573,7 @@
         regional.regionsAt = Date.now();
       }
       if (isCountryCode(response.selfCountry)) regional.selfCountry = response.selfCountry;
-      setRegionalStatus(
-        regions.length ? "" : "error",
-        regions.length
-          ? ""
-          : "The relay returned no regional proxies right now. Free proxy lists are flaky; try again later.",
-      );
+      setRegionalStatus(regions.length ? "" : "error", regions.length ? "" : "No countries right now.");
       saveRegionalCache();
       if (els) render();
     });
@@ -585,19 +584,13 @@
     const country = effectiveRegionalCountry();
     const context = readRegionalContext();
     if (!context.token) {
-      setRegionalStatus(
-        "error",
-        "No Discord token found in this tab. Reload Quest Home while signed in and try again.",
-      );
+      setRegionalStatus("error", "Sign in to Discord first.");
       render();
       return;
     }
     regionalBusy.scan = true;
     const name = countryLabel(country);
-    setRegionalStatus(
-      "busy",
-      `Scanning ${name} (${country}) through free proxies… this can take up to a minute.`,
-    );
+    setRegionalStatus("busy", `Scanning ${name}...`);
     render();
     sendRegional(
       "/regional/scan",
@@ -613,7 +606,7 @@
             quests: (previous && previous.quests) || [],
             error,
           };
-          setRegionalStatus("error", `${country}: ${error}`);
+          setRegionalStatus("error", error);
           saveRegionalCache();
           render();
           return;
@@ -629,9 +622,7 @@
         regional.results[country] = { at, quests, error: "" };
         setRegionalStatus(
           quests.length ? "ok" : "",
-          quests.length
-            ? `${quests.length} regional quest${quests.length === 1 ? "" : "s"} found in ${name} via ${response.proxy || "a public proxy"}.`
-            : `No regional quests returned for ${name} right now.`,
+          quests.length ? `${quests.length} quest${quests.length === 1 ? "" : "s"} found.` : "",
         );
         pruneRegional(regional);
         saveRegionalCache();
@@ -647,25 +638,19 @@
     const country = effectiveRegionalCountry();
     const context = readRegionalContext();
     if (!context.token) {
-      setRegionalStatus(
-        "error",
-        "No Discord token found in this tab. Reload Quest Home while signed in and try again.",
-      );
+      setRegionalStatus("error", "Sign in to Discord first.");
       render();
       return;
     }
     const taskType = regionalTaskType(quest);
     if (!taskType) {
-      setRegionalStatus("error", "This quest has no recognisable task type and cannot be accepted.");
+      setRegionalStatus("error", "Unsupported quest.");
       render();
       return;
     }
     const name = regionalQuestName(quest);
     regionalBusy.enrollId = quest.id;
-    setRegionalStatus(
-      "busy",
-      `Accepting "${name}" from ${countryLabel(country)} through free proxies…`,
-    );
+    setRegionalStatus("busy", `Accepting ${name}...`);
     render();
     sendRegional(
       "/regional/enroll",
@@ -679,7 +664,7 @@
         regionalBusy.enrollId = "";
         if (!response || !response.ok) {
           const error = (response && response.error) || "Regional enrollment failed.";
-          setRegionalStatus("error", `${country}: ${error}`);
+          setRegionalStatus("error", error);
           render();
           return;
         }
@@ -724,10 +709,7 @@
           target,
           taskType,
         };
-        setRegionalStatus(
-          "ok",
-          `Accepted "${name}". Press "Run accepted quests" to finish it on this browser.`,
-        );
+        setRegionalStatus("ok", `Accepted ${name}.`);
         pruneRegional(regional);
         saveRegionalCache();
         render();
@@ -767,54 +749,164 @@
     startRun(false);
   }
 
-  function updateRegionPanel() {
-    if (!els || !els.region) return;
-    els.region.hidden = !regionOpen;
-    els.regionBtn.classList.toggle("is-active", regionOpen);
-    if (widget) widget.classList.toggle("has-region", regionOpen);
-    if (!regionOpen) return;
+  function shortRelayError(error) {
+    const text = String(error || "").trim();
+    if (!text) return "Failed.";
+    if (/reach the quest relay|Failed to fetch|NetworkError|timed out/i.test(text)) return "Relay unreachable.";
+    if (/no .*prox|proxy/i.test(text)) return "No working proxy.";
+    if (/token/i.test(text)) return "Sign in to Discord first.";
+    if (/rate|429/i.test(text)) return "Discord rate limit.";
+    if (/invalid country|invalid quest/i.test(text)) return "Bad request.";
+    return text.length > 56 ? `${text.slice(0, 53)}...` : text;
+  }
 
-    const list = regionalCountryList();
-    const selected = effectiveRegionalCountry();
-    const optionSig = list
-      .map((row) => `${row.id}:${row.name}:${row.count || 0}:${row.self ? 1 : 0}`)
-      .join("|");
-    if (optionSig !== regionOptionsSig) {
-      regionOptionsSig = optionSig;
-      els.regionSelect.textContent = "";
-      for (const row of list) {
-        const option = document.createElement("option");
-        option.value = row.id;
-        const count = row.count ? ` · ${row.count}` : "";
-        option.textContent = `${row.name} (${row.id})${count}${row.self ? " · relay" : ""}`;
-        els.regionSelect.appendChild(option);
+  function flagIcon(country, className) {
+    const code = isCountryCode(country) ? country.toLowerCase() : "";
+    const img = el("img", className || "tcq-flag");
+    img.alt = "";
+    img.loading = "lazy";
+    img.draggable = false;
+    if (code) {
+      try {
+        img.src = chrome.runtime.getURL(`assets/flags/${code}.svg`);
+      } catch (error) {
+        img.src = "";
       }
     }
-    if (els.regionSelect.value !== selected) els.regionSelect.value = selected;
+    img.addEventListener("error", () => {
+      if (img.dataset.fallback === "1") return;
+      img.dataset.fallback = "1";
+      img.src =
+        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23949ba4' stroke-width='2'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18'/%3E%3C/svg%3E";
+    });
+    return img;
+  }
 
-    els.regionScan.disabled = regionalBusy.scan || Boolean(regionalBusy.enrollId) || regionalBusy.regions;
-    els.regionScan.textContent = regionalBusy.scan
-      ? "Scanning…"
-      : regionalBusy.regions
-        ? "Loading…"
-        : "Scan region";
+  function chooseRegion(cc) {
+    if (!isCountryCode(cc)) return;
+    regional.country = cc;
+    regionMenuOpen = false;
+    regionPanelOpen = true;
+    setRegionalStatus("busy", "Scanning...");
+    saveRegionalCache();
+    scanRegional();
+  }
 
-    const status = regionalStatus;
-    els.regionStatus.hidden = !status.text;
-    els.regionStatus.textContent = status.text;
-    els.regionStatus.dataset.kind = status.kind || "";
+  function updateRegionMenu() {
+    if (!els || !els.regionMenu) return;
+    const open = regionMenuOpen && expanded;
+    els.regionMenu.hidden = !open;
+    els.regionBtn.classList.toggle("is-active", open);
+    els.regionBtn.setAttribute("aria-expanded", String(open));
+    if (!open) return;
 
-    const result = regional.results[selected];
+    const rawList = regionalCountryList();
+    const selected = effectiveRegionalCountry();
+    const query = regionSearch.trim().toLowerCase();
+    const loading = regionalBusy.regions && regional.regions.length === 0;
+    const list = rawList.slice().sort((a, b) => {
+      if (a.self !== b.self) return a.self ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    const rect = els.regionBtn.getBoundingClientRect();
+    const menuWidth = Math.min(280, Math.max(220, window.innerWidth - 24));
+    let left = rect.right - menuWidth;
+    left = Math.min(Math.max(8, left), Math.max(8, window.innerWidth - menuWidth - 8));
+    let top = rect.bottom + 6;
+    const maxTop = window.innerHeight - 60 - 220;
+    if (top > maxTop) top = Math.max(8, rect.top - 6 - Math.min(360, window.innerHeight - 24));
+    els.regionMenu.style.left = `${Math.round(left)}px`;
+    els.regionMenu.style.top = `${Math.round(top)}px`;
+    els.regionMenu.style.width = `${menuWidth}px`;
+
+    const sig = [
+      selected,
+      query,
+      loading ? "1" : "0",
+      list.map((row) => `${row.id}:${row.name}`).join("|"),
+    ].join("~");
+    if (sig === regionMenuSig) return;
+    regionMenuSig = sig;
+
+    els.regionList.textContent = "";
+    if (loading) {
+      els.regionMenuStatus.textContent = "Loading...";
+      return;
+    }
+    const rows = list.filter((row) => {
+      if (!query) return true;
+      return row.name.toLowerCase().includes(query) || row.id.toLowerCase().includes(query);
+    });
+    els.regionMenuStatus.textContent = query
+      ? `${rows.length} result${rows.length === 1 ? "" : "s"}`
+      : `${rows.length} countries`;
+    if (!rows.length) {
+      els.regionList.appendChild(el("div", "tcq-region-menu-empty", "No countries found."));
+      return;
+    }
+    let activeItem = null;
+    for (const row of rows) {
+      const item = el("button", "tcq-region-menu-item");
+      item.type = "button";
+      item.dataset.country = row.id;
+      item.title = row.name;
+      if (row.id === selected) {
+        item.classList.add("is-active");
+        item.setAttribute("aria-current", "true");
+        activeItem = item;
+      }
+      item.appendChild(flagIcon(row.id, "tcq-flag"));
+      item.appendChild(el("span", "tcq-region-menu-name", row.name));
+      item.addEventListener("click", () => {
+        regionSearch = "";
+        if (els && els.regionSearchInput) els.regionSearchInput.value = "";
+        chooseRegion(row.id);
+      });
+      els.regionList.appendChild(item);
+    }
+    if (activeItem) els.regionList.scrollTop = Math.max(0, activeItem.offsetTop - 48);
+  }
+
+  function updateRegionPanel() {
+    if (!els || !els.region) return;
+    const selected = effectiveRegionalCountry();
     const pending = acceptedRegionalPending();
     const acceptedTotal = Object.keys(regional.accepted).length;
-    els.regionRun.hidden = acceptedTotal === 0;
-    els.regionRun.disabled = isBusy() || Boolean(regionalBusy.scan) || Boolean(regionalBusy.enrollId) || pending.length === 0;
-    els.regionRun.textContent =
-      pending.length > 0
-        ? `Run accepted quests (${pending.length})`
-        : "Accepted quests complete";
+    const result = regional.results[selected];
+    const open =
+      regionPanelOpen &&
+      (Boolean(regionalStatus.text) || Boolean(result) || acceptedTotal > 0);
+    els.region.hidden = !open;
+    els.regionBtn.classList.toggle("has-results", open);
+    if (widget) widget.classList.toggle("has-region", open);
+    if (!open) {
+      regionSig = "";
+      return;
+    }
 
-    // Rebuild the result rows only when their visible state changes.
+    const headSig = selected;
+    if (els.regionHeadFlag.dataset.sig !== headSig) {
+      els.regionHeadFlag.dataset.sig = headSig;
+      els.regionHeadFlag.textContent = "";
+      els.regionHeadFlag.appendChild(flagIcon(selected, "tcq-flag"));
+      els.regionTitle.textContent = countryLabel(selected);
+    }
+
+    const status = regionalStatus;
+    const statusText = status.text
+      ? status.kind === "error"
+        ? shortRelayError(status.text)
+        : status.text
+      : "";
+    els.regionStatus.hidden = !statusText;
+    els.regionStatus.textContent = statusText;
+    els.regionStatus.dataset.kind = status.kind || "";
+
+    els.regionRun.hidden = pending.length === 0;
+    els.regionRun.disabled =
+      isBusy() || Boolean(regionalBusy.scan) || Boolean(regionalBusy.enrollId) || pending.length === 0;
+    els.regionRun.textContent = pending.length > 0 ? `Run accepted (${pending.length})` : "Accepted done";
+
     const rowState = [];
     if (result && Array.isArray(result.quests)) {
       for (const quest of result.quests) {
@@ -828,8 +920,9 @@
     }
     const resultSig = [
       selected,
+      regionPanelOpen ? "1" : "0",
       result ? result.at : "",
-      result ? result.error || "" : "none",
+      result ? result.quests.length : "none",
       regionalBusy.scan ? "scan" : "",
       regionalBusy.enrollId || "",
       rowState.join(","),
@@ -838,26 +931,18 @@
     regionSig = resultSig;
 
     els.regionResults.textContent = "";
+    if (regionalBusy.scan && (!result || !result.at)) return;
     if (!result) {
-      els.regionResults.appendChild(
-        el(
-          "p",
-          "tcq-region-empty",
-          regionalBusy.scan
-            ? "Scanning…"
-            : "Pick a country, then press Scan region to list its regional quests.",
-        ),
-      );
+      if (!regionalStatus.text) {
+        els.regionResults.appendChild(el("p", "tcq-region-empty", "No quests yet."));
+      }
       return;
     }
     if (result.error && (!Array.isArray(result.quests) || result.quests.length === 0)) {
-      els.regionResults.appendChild(el("p", "tcq-region-empty tcq-region-error", result.error));
       return;
     }
     if (!Array.isArray(result.quests) || result.quests.length === 0) {
-      els.regionResults.appendChild(
-        el("p", "tcq-region-empty", "No regional quests returned for this country right now."),
-      );
+      els.regionResults.appendChild(el("p", "tcq-region-empty", "No quests found."));
       return;
     }
     for (const quest of result.quests) {
@@ -866,7 +951,7 @@
       info.appendChild(el("span", "tcq-region-quest-name", regionalQuestName(quest)));
       const taskType = regionalTaskType(quest);
       const target = regionalTarget(quest, taskType);
-      const bits = [TASK_LABELS[taskType] || taskType || "Unknown task"];
+      const bits = [TASK_LABELS[taskType] || taskType || "Quest"];
       if (target > 0) bits.push(formatDuration(target));
       const expiresAt = regionalExpiryMs(quest);
       if (expiresAt) bits.push(formatRemaining(expiresAt));
@@ -884,21 +969,16 @@
       } else if (!supported) {
         button.textContent = "Unsupported";
         button.disabled = true;
-        button.title = "This task type cannot be automated by the extension.";
       } else if (regionalBusy.enrollId === quest.id) {
-        button.textContent = "Accepting…";
+        button.textContent = "Accepting...";
         button.disabled = true;
       } else {
         button.textContent = "Accept";
         button.disabled = Boolean(regionalBusy.enrollId) || regionalBusy.scan;
-        button.title = "Accept this quest from the selected region and queue it to run here.";
         button.addEventListener("click", () => enrollRegional(quest));
       }
       row.appendChild(button);
       els.regionResults.appendChild(row);
-    }
-    if (result && result.error) {
-      els.regionResults.appendChild(el("p", "tcq-region-empty tcq-region-error", result.error));
     }
   }
 
@@ -1058,6 +1138,7 @@
       "",
       () => {
         expanded = !expanded;
+        if (!expanded) regionMenuOpen = false;
         try {
           localStorage.setItem(EXPANDED_KEY, String(expanded));
         } catch (error) {
@@ -1093,13 +1174,28 @@
 
     const regionBtn = el("button", "tcq-btn tcq-btn-ghost");
     regionBtn.type = "button";
-    regionBtn.title = "Show regional quest info";
+    regionBtn.title = "Regional quests";
     regionBtn.innerHTML = ICONS.globe;
     regionBtn.appendChild(el("span", null, "Regional"));
-    regionBtn.addEventListener("click", () => {
-      regionOpen = !regionOpen;
+    regionBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      regionMenuOpen = !regionMenuOpen;
+      if (regionMenuOpen) {
+        regionPanelOpen = false;
+        loadRegionalCountries(false);
+      } else {
+        regionSearch = "";
+        if (els && els.regionSearchInput) els.regionSearchInput.value = "";
+        regionMenuSig = "";
+      }
       render();
-      if (regionOpen) loadRegionalCountries(false);
+      if (regionMenuOpen && els && els.regionSearchInput) {
+        try {
+          els.regionSearchInput.focus();
+        } catch (error) {
+          /* ignore */
+        }
+      }
     });
     controls.appendChild(regionBtn);
     details.appendChild(controls);
@@ -1158,43 +1254,49 @@
     statusline.appendChild(statusText);
     details.appendChild(statusline);
 
+    const regionMenu = el("div", "tcq-region-menu");
+    regionMenu.hidden = true;
+    regionMenu.setAttribute("role", "dialog");
+    regionMenu.setAttribute("aria-label", "Regional quests");
+    const regionSearchWrap = el("div", "tcq-region-search");
+    regionSearchWrap.innerHTML = ICONS.search;
+    const regionSearchInput = el("input", "tcq-region-search-input");
+    regionSearchInput.type = "search";
+    regionSearchInput.placeholder = "Search countries";
+    regionSearchInput.spellcheck = false;
+    regionSearchInput.autocomplete = "off";
+    regionSearchInput.addEventListener("input", () => {
+      regionSearch = String(regionSearchInput.value || "").trim().toLowerCase();
+      regionMenuSig = "";
+      updateRegionMenu();
+    });
+    regionSearchWrap.appendChild(regionSearchInput);
+    regionMenu.appendChild(regionSearchWrap);
+    const regionList = el("div", "tcq-region-list");
+    regionMenu.appendChild(regionList);
+    const regionMenuStatus = el("div", "tcq-region-menu-status");
+    regionMenu.appendChild(regionMenuStatus);
+    document.body.appendChild(regionMenu);
+
     const region = el("div", "tcq-region");
     region.hidden = true;
     const regionHead = el("div", "tcq-region-head");
-    regionHead.appendChild(el("span", "tcq-region-title", "Regional quests"));
-    regionHead.appendChild(el("span", "tcq-region-badge", "free proxies"));
-    region.appendChild(regionHead);
-    region.appendChild(
-      el(
-        "p",
-        "tcq-region-note",
-        "Discord decides regional quests from your IP. The relay scans and accepts them through free public proxies (not a VPN). These proxies are untrusted volunteers and can be slow or offline; traffic stays TLS-encrypted end to end. Completion still runs here on your normal connection.",
-      ),
-    );
-    const regionRow = el("div", "tcq-region-controls");
-    const regionSelect = el("select", "tcq-region-select");
-    regionSelect.setAttribute("aria-label", "Regional quest country");
-    regionSelect.addEventListener("change", () => {
-      const cc = regionSelect.value;
-      if (!isCountryCode(cc)) return;
-      regional.country = cc;
-      regionalStatus = { kind: "", text: "" };
-      regionSig = "";
-      saveRegionalCache();
+    const regionHeadFlag = el("span", "tcq-region-head-flag");
+    const regionTitle = el("span", "tcq-region-title", "Regional");
+    const regionClose = iconButton("tcq-icon-btn tcq-region-close", "Hide regional results", ICONS.close, () => {
+      regionPanelOpen = false;
       render();
     });
-    regionRow.appendChild(regionSelect);
-    const regionScan = el("button", "tcq-btn tcq-region-scan", "Scan region");
-    regionScan.type = "button";
-    regionScan.addEventListener("click", () => scanRegional());
-    regionRow.appendChild(regionScan);
-    region.appendChild(regionRow);
+    regionHead.appendChild(regionHeadFlag);
+    regionHead.appendChild(regionTitle);
+    regionHead.appendChild(regionClose);
+    region.appendChild(regionHead);
     const regionStatus = el("p", "tcq-region-status");
     regionStatus.hidden = true;
     region.appendChild(regionStatus);
     const regionResults = el("div", "tcq-region-results");
     region.appendChild(regionResults);
-    const regionRun = el("button", "tcq-btn tcq-btn-primary tcq-region-run", "Run accepted quests");
+    const regionRun = el("button", "tcq-btn tcq-btn-primary tcq-region-run", "Run accepted");
     regionRun.type = "button";
     regionRun.hidden = true;
     regionRun.addEventListener("click", () => runAcceptedQuests());
@@ -1235,9 +1337,13 @@
       meta,
       refresh,
       regionBtn,
+      regionMenu,
+      regionSearchInput,
+      regionList,
+      regionMenuStatus,
       region,
-      regionSelect,
-      regionScan,
+      regionHeadFlag,
+      regionTitle,
       regionStatus,
       regionResults,
       regionRun,
@@ -1261,9 +1367,13 @@
 
   function removeWidget() {
     if (widget) widget.remove();
+    const strayMenus = document.querySelectorAll(".tcq-region-menu");
+    for (const menu of strayMenus) menu.remove();
     widget = null;
     els = null;
     dragState = null;
+    regionMenuOpen = false;
+    regionMenuSig = "";
     entryEls.clear();
   }
 
@@ -1867,8 +1977,8 @@
     }
     els.meta.textContent = meta;
 
-    els.region.hidden = !regionOpen;
-    els.regionBtn.classList.toggle("is-active", regionOpen);
+    updateRegionPanel();
+    updateRegionMenu();
     for (const mode of Object.keys(els.speedButtons)) {
       els.speedButtons[mode].classList.toggle("is-active", speedMode === mode);
       els.speedButtons[mode].setAttribute("aria-pressed", String(speedMode === mode));
@@ -2072,7 +2182,36 @@
     /* extension context can be invalidated after a reload */
   }
 
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (!regionMenuOpen) return;
+      const target = event.target;
+      if (
+        els &&
+        ((els.regionMenu && els.regionMenu.contains(target)) ||
+          (els.regionBtn && els.regionBtn.contains(target)))
+      ) {
+        return;
+      }
+      regionMenuOpen = false;
+      regionSearch = "";
+      if (els && els.regionSearchInput) els.regionSearchInput.value = "";
+      regionMenuSig = "";
+      render();
+    },
+    true,
+  );
+
   document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && regionMenuOpen) {
+      regionMenuOpen = false;
+      regionSearch = "";
+      if (els && els.regionSearchInput) els.regionSearchInput.value = "";
+      regionMenuSig = "";
+      render();
+      return;
+    }
     if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const key = String(event.key || "").toLowerCase();
     if (key !== "q" && key !== "r") return;
@@ -2083,6 +2222,7 @@
       return;
     }
     expanded = !expanded;
+    if (!expanded) regionMenuOpen = false;
     try {
       localStorage.setItem(EXPANDED_KEY, String(expanded));
     } catch (error) {

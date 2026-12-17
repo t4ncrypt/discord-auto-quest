@@ -664,100 +664,222 @@
   background: rgba(242, 85, 90, 0.08);
 }
 
-/* ---------- regional info ---------- */
+/* ---------- regional quests ---------- */
 
+/* Portaled to <body>: #tcq-widget clips its children (overflow: hidden and
+   backdrop-filter), so this mirrors Questa's detached region menu. */
+.tcq-region-menu {
+  box-sizing: border-box;
+  position: fixed;
+  z-index: 2147483646;
+  display: flex;
+  flex-direction: column;
+  width: 280px;
+  max-height: min(420px, calc(100vh - 24px));
+  background: rgba(17, 18, 22, 0.98);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  box-shadow:
+    0 18px 45px rgba(0, 0, 0, 0.55),
+    0 2px 8px rgba(0, 0, 0, 0.35);
+  color: #dbdee1;
+  font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tcq-region-menu[hidden] {
+  display: none !important;
+}
+
+.tcq-region-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 8px 12px;
+  background: #16171a;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  color: #949ba4;
+}
+
+.tcq-region-search svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.tcq-region-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: #dbdee1;
+  font: inherit;
+  font-size: 12px;
+}
+
+.tcq-region-search-input::placeholder {
+  color: #6d727a;
+}
+
+.tcq-region-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.tcq-region-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 6px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+.tcq-region-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.tcq-region-list::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.tcq-region-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #dbdee1;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.tcq-region-menu-item:hover,
+.tcq-region-menu-item:focus-visible {
+  background: #5865f2;
+  color: #fff;
+  outline: none;
+}
+
+.tcq-region-menu-item.is-active {
+  background: rgba(88, 101, 242, 0.24);
+  color: #fff;
+}
+
+.tcq-region-menu-item.is-active:hover,
+.tcq-region-menu-item.is-active:focus-visible {
+  background: #5865f2;
+}
+
+.tcq-flag {
+  display: block;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 2px;
+  object-fit: cover;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.tcq-region-menu-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tcq-region-menu-empty {
+  padding: 18px 10px;
+  color: #6d727a;
+  font-size: 11.5px;
+  text-align: center;
+}
+
+.tcq-region-menu-status {
+  flex: none;
+  padding: 6px 12px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  color: #6d727a;
+  font-size: 10.5px;
+}
+
+/* Inline results panel: only shown once there is something to show. */
 .tcq-region {
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
-  padding: 9px 10px;
-  border: 1px solid rgba(88, 101, 242, 0.3);
-  border-radius: 10px;
-  background: rgba(88, 101, 242, 0.055);
+  padding: 7px 8px;
+  border: 1px solid var(--tcq-border);
+  border-radius: 9px;
+  background: var(--tcq-panel);
   color: var(--tcq-muted);
   font-size: 10.5px;
-  line-height: 1.45;
+  line-height: 1.4;
   user-select: text;
 }
 
 .tcq-region-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
+}
+
+.tcq-region-head-flag {
+  display: inline-flex;
+  flex: none;
+}
+
+.tcq-region-head-flag .tcq-flag {
+  width: 16px;
+  height: 16px;
 }
 
 .tcq-region-title {
-  color: var(--tcq-title);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-}
-
-.tcq-region-badge {
-  padding: 1px 6px;
-  border: 1px solid rgba(240, 178, 50, 0.32);
-  border-radius: 999px;
-  background: var(--tcq-yellow-faint);
-  color: var(--tcq-yellow);
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-}
-
-.tcq-region p {
-  margin: 0;
-}
-
-.tcq-region-note {
-  color: var(--tcq-muted);
-  font-size: 10px;
-  line-height: 1.45;
-}
-
-.tcq-region-controls {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-}
-
-.tcq-region-select {
   flex: 1 1 auto;
   min-width: 0;
-  height: 27px;
-  padding: 0 7px;
-  border: 1px solid var(--tcq-border);
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.32);
-  color: var(--tcq-text);
-  font: inherit;
-  font-size: 10.5px;
-  font-weight: 600;
-  cursor: pointer;
+  overflow: hidden;
+  color: var(--tcq-title);
+  font-size: 11px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.tcq-region-select:focus-visible {
-  outline: 2px solid var(--tcq-accent);
-  outline-offset: 1px;
+.tcq-region-close {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
 }
 
-.tcq-region-select option {
-  background: #15171d;
-  color: #e8eaee;
-}
-
-.tcq-region .tcq-btn {
-  height: 27px;
-  padding: 0 9px;
-  font-size: 10.5px;
+.tcq-region-close svg {
+  width: 12px;
+  height: 12px;
 }
 
 .tcq-region-status {
+  margin: 0;
   color: var(--tcq-muted);
-  font-size: 10px;
+  font-size: 10.5px;
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -778,7 +900,7 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 168px;
+  max-height: 150px;
   overflow-y: auto;
   padding-right: 2px;
   scrollbar-width: thin;
@@ -786,13 +908,9 @@
 }
 
 .tcq-region-empty {
+  margin: 0;
   color: var(--tcq-faint);
-  font-size: 10px;
-  line-height: 1.4;
-}
-
-.tcq-region-empty.tcq-region-error {
-  color: #ffa4a7;
+  font-size: 10.5px;
 }
 
 .tcq-region-row-item {
@@ -800,7 +918,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 5px 7px;
+  padding: 5px 6px 5px 7px;
   border: 1px solid var(--tcq-border);
   border-radius: 8px;
   background: var(--tcq-panel);
@@ -814,24 +932,24 @@
 }
 
 .tcq-region-quest-name {
+  overflow: hidden;
   color: var(--tcq-title);
   font-size: 10.5px;
   font-weight: 650;
-  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .tcq-region-quest-meta {
+  overflow: hidden;
   color: var(--tcq-faint);
   font-size: 9.5px;
-  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.tcq-region-accept {
-  flex: 0 0 auto;
+.tcq-region .tcq-btn {
+  flex: none;
   height: 24px;
   padding: 0 8px;
   font-size: 10px;
@@ -846,14 +964,13 @@
 
 .tcq-region-run {
   align-self: flex-start;
+  height: 26px;
+  padding: 0 9px;
+  font-size: 10.5px;
 }
 
 #tcq-widget.has-region .tcq-list {
   max-height: 170px;
-}
-
-#tcq-widget.has-region .tcq-region-results {
-  max-height: 150px;
 }
 
 /* ---------- quest list ---------- */

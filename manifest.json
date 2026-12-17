@@ -87,7 +87,8 @@
         "https://ptb.discord.com/*"
       ],
       "resources": [
-        "assets/logo/*.png"
+        "assets/logo/*.png",
+        "assets/flags/*.svg"
       ]
     }
   ],
