@@ -303,6 +303,31 @@ const REGION_RE = /^[A-Z]{2}$/;
 const QUEST_ID_RE = /^\d{5,25}$/;
 const DISCORD_TOKEN_RE = /^[\w.-]{20,400}$/;
 
+const DEFAULT_CLIENT_BUILD_NUMBER = 652418;
+
+function buildWebSuperProperties(locale, userAgent) {
+  const ua = String(userAgent || "");
+  const match = ua.match(/(?:Chrome|Thorium)\/([\d.]+)/);
+  const os = /Windows/i.test(ua) ? "Windows" : /Mac OS X|Macintosh/i.test(ua) ? "Mac OS X" : /Linux/i.test(ua) ? "Linux" : "Windows";
+  const info = {
+    os,
+    browser: "Chrome",
+    device: "",
+    system_locale: locale,
+    browser_user_agent: ua,
+    browser_version: match ? match[1] : "133.0.0.0",
+    os_version: /Windows/i.test(ua) ? "10" : "",
+    referrer: "",
+    referring_domain: "",
+    referrer_current: "",
+    referring_domain_current: "",
+    release_channel: "stable",
+    client_build_number: DEFAULT_CLIENT_BUILD_NUMBER,
+    client_event_source: null,
+  };
+  return Buffer.from(JSON.stringify(info), "utf8").toString("base64");
+}
+
 function regionalContextHeaders(token, body) {
   const input = isPlainObject(body) ? body : {};
   const headers = { Authorization: token };
@@ -319,9 +344,14 @@ function regionalContextHeaders(token, body) {
   headers["Accept-Language"] = `${locale},en;q=0.9`;
   headers["X-Discord-Locale"] = locale;
   headers["X-Discord-Timezone"] = timezone;
+  const cookies =
+    typeof input.cookies === "string" ? input.cookies.replace(/[\r\n]+/g, " ").trim().slice(0, 8000) : "";
+  if (cookies) headers.Cookie = cookies;
   const superProperties = input.superProperties;
   if (typeof superProperties === "string" && /^[A-Za-z0-9+/=]{20,8192}$/.test(superProperties)) {
     headers["X-Super-Properties"] = superProperties;
+  } else {
+    headers["X-Super-Properties"] = buildWebSuperProperties(locale, userAgent);
   }
   return headers;
 }
@@ -338,7 +368,7 @@ function regionalEnrollBody(raw) {
   const location = Number(input.location);
   out.location = Number.isFinite(location) && location >= 0 && location <= 100 ? Math.floor(location) : 11;
   if (typeof input.traffic_metadata_sealed === "string" && input.traffic_metadata_sealed.length > 10) {
-    out.traffic_metadata_sealed = input.traffic_metadata_sealed.slice(0, 4096);
+    out.traffic_metadata_sealed = input.traffic_metadata_sealed.slice(0, 65536);
   }
   return out;
 }
@@ -368,7 +398,7 @@ app.get("/regional/regions", requireKey, async (req, res) => {
     });
   } catch (error) {
     console.error("[sink] regional regions failed:", error);
-    return fail(res, 502, "could not load proxy catalog");
+    return res.json({ ok: false, error: "Could not load the proxy country list right now." });
   }
 });
 
@@ -390,28 +420,44 @@ app.post("/regional/scan", requireKey, async (req, res) => {
       },
       budgetMs,
     );
-    if (result.status !== 200 || !result.json || !Array.isArray(result.json.quests)) {
+    const payload = result.json && typeof result.json === "object" ? result.json : {};
+    const gates = {
+      questAccessSuspendedUntil: payload.quest_access_suspended_until || null,
+      questEnrollmentBlockedUntil: payload.quest_enrollment_blocked_until || null,
+    };
+    if (result.status !== 200 || !Array.isArray(payload.quests)) {
       return res.json({
         ok: false,
         country,
         status: result.status,
         proxy: result.proxy,
         ms: result.ms,
+        ...gates,
         error: discordErrorMessage(result, "Discord did not return a quest list"),
       });
     }
+    // Never forward the raw request token in logs; this response goes only to
+    // the authenticated extension.
     return res.json({
       ok: true,
       country,
+      status: result.status,
       proxy: result.proxy,
       ms: result.ms,
-      quests: result.json.quests,
+      quests: payload.quests,
+      excluded: Array.isArray(payload.excluded_quests) ? payload.excluded_quests.length : 0,
+      ...gates,
     });
   } catch (error) {
     const message = (error && error.message) || String(error);
-    const status = error && error.code === "NO_PROXY" ? 502 : 500;
     console.warn(`[sink] regional scan failed: ${message}`);
-    return res.status(status).json({ ok: false, error: `Regional scan failed: ${message}` });
+    const noProxy = Boolean(error && error.code === "NO_PROXY");
+    return res.json({
+      ok: false,
+      country: String((req.body && req.body.country) || "").trim().toUpperCase(),
+      status: noProxy ? 502 : 500,
+      error: message,
+    });
   }
 });
 
@@ -449,9 +495,15 @@ app.post("/regional/enroll", requireKey, async (req, res) => {
     });
   } catch (error) {
     const message = (error && error.message) || String(error);
-    const status = error && error.code === "NO_PROXY" ? 502 : 500;
     console.warn(`[sink] regional enroll failed: ${message}`);
-    return res.status(status).json({ ok: false, error: `Regional enroll failed: ${message}` });
+    const noProxy = Boolean(error && error.code === "NO_PROXY");
+    return res.json({
+      ok: false,
+      country: String((req.body && req.body.country) || "").trim().toUpperCase(),
+      questId: String((req.body && req.body.questId) || "").trim(),
+      status: noProxy ? 502 : 500,
+      error: message,
+    });
   }
 });
 

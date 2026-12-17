@@ -11,6 +11,7 @@
   const DEVICE_KEY = "tcqDeviceId";
   const STATUS_KEY = "tcqSyncStatus";
   const HEADER_TOKENS_KEY = "tcqHeaderTokens";
+  const SUPER_PROPS_KEY = "tcqSuperProperties";
   const MAX_HEADER_TOKENS = 5;
   const DISCORD_API_URLS = [
     "https://discord.com/api/*",
@@ -226,6 +227,25 @@
   // Redundancy path: webRequest sees Discord API Authorization headers even
   // when the page's localStorage is not readable from an injected script.
   let lastHeaderToken = "";
+  // Real X-Super-Properties values seen on Discord traffic. The page's webpack
+  // store is inaccessible from content scripts; mirroring the live header
+  // makes regional relay requests carry the same client fingerprint as the tab.
+  let lastSuperProperties = "";
+  let lastSuperPropertiesAt = 0;
+
+  async function recordSuperProperties(value) {
+    const cleaned = typeof value === "string" ? value.trim() : "";
+    if (!/^[A-Za-z0-9+/=]{20,8192}$/.test(cleaned)) return;
+    const now = Date.now();
+    if (cleaned === lastSuperProperties || now - lastSuperPropertiesAt < 5000) return;
+    lastSuperProperties = cleaned;
+    lastSuperPropertiesAt = now;
+    try {
+      await chrome.storage.local.set({ [SUPER_PROPS_KEY]: cleaned });
+    } catch (error) {
+      /* storage unavailable */
+    }
+  }
 
   async function recordHeaderToken(value) {
     const token = cleanHeaderToken(value);
@@ -259,11 +279,17 @@
         (details) => {
           const headers = details && details.requestHeaders;
           if (!Array.isArray(headers)) return;
+          let foundAuthorization = false;
           for (const header of headers) {
-            if (header && typeof header.name === "string" && header.name.toLowerCase() === "authorization") {
+            if (!header || typeof header.name !== "string") continue;
+            const name = header.name.toLowerCase();
+            if (name === "authorization") {
               recordHeaderToken(header.value);
-              break;
+              foundAuthorization = true;
+            } else if (name === "x-super-properties") {
+              recordSuperProperties(header.value);
             }
+            if (foundAuthorization && lastSuperProperties) break;
           }
         },
         { urls: DISCORD_API_URLS, types: ["xmlhttprequest"] },
@@ -648,45 +674,89 @@
     if (!cfg.apiKey) return { ok: false, error: "No ingest API key set." };
     const baseUrl = await resolveSinkUrl(cfg);
     if (!baseUrl) return { ok: false, error: "Invalid sink URL." };
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REGIONAL_TIMEOUT_MS);
-    try {
-      const isGet = path === "/regional/regions";
-      const response = await fetch(`${baseUrl}${path}`, {
-        method: isGet ? "GET" : "POST",
-        headers: {
-          "X-Ingest-Key": cfg.apiKey,
-          "X-Pinggy-No-Screen": "true",
-          ...(isGet ? {} : { "Content-Type": "application/json" }),
-        },
-        body: isGet ? undefined : JSON.stringify(payload || {}),
-        signal: controller.signal,
-      });
-      let data = null;
+    const isGet = path === "/regional/regions";
+    const maxAttempts = isGet ? 1 : 2;
+    let forwardPayload = payload;
+    if (!isGet && payload && typeof payload === "object") {
+      // Prefer the real X-Super-Properties captured from Discord's own traffic.
       try {
-        data = await response.json();
+        const stored = await chrome.storage.local.get(SUPER_PROPS_KEY);
+        const live = stored && stored[SUPER_PROPS_KEY];
+        if (typeof live === "string" && /^[A-Za-z0-9+/=]{20,8192}$/.test(live)) {
+          forwardPayload = { ...payload, superProperties: live };
+        }
       } catch (error) {
-        data = null;
+        /* storage unavailable: keep the page-provided value */
       }
-      if (!response.ok) {
-        const message =
-          (data && data.error) ||
-          (response.status === 404 ? "The sink does not support regional quests yet." : `sink returned ${response.status}`);
-        return { ok: false, status: response.status, error: message };
-      }
-      if (!data || typeof data !== "object") return { ok: false, error: "Sink returned an empty response." };
-      return { ...data, ok: Boolean(data.ok) };
-    } catch (error) {
-      const aborted = error && error.name === "AbortError";
-      return {
-        ok: false,
-        error: aborted
-          ? "Regional relay timed out."
-          : "Could not reach the quest relay. Check your connection and try again.",
-      };
-    } finally {
-      clearTimeout(timer);
     }
+    let lastResult = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), REGIONAL_TIMEOUT_MS);
+      try {
+        const response = await fetch(`${baseUrl}${path}`, {
+          method: isGet ? "GET" : "POST",
+          headers: {
+            "X-Ingest-Key": cfg.apiKey,
+            "X-Pinggy-No-Screen": "true",
+            ...(isGet ? {} : { "Content-Type": "application/json" }),
+          },
+          body: isGet ? undefined : JSON.stringify(forwardPayload || {}),
+          signal: controller.signal,
+        });
+        const rawText = await response.text();
+        let data = null;
+        try {
+          data = JSON.parse(rawText);
+        } catch (error) {
+          data = null;
+        }
+        const htmlGateway =
+          !data && /<html|cloudflare|bad gateway|error 5\d\d/i.test(rawText || "");
+        if (!response.ok || (!data && htmlGateway)) {
+          const status = response.status || 0;
+          const retryable = !isGet && (htmlGateway || status === 429 || status === 502 || status === 503 || status === 504);
+          const message =
+            (data && data.error) ||
+            (htmlGateway
+              ? `Quest relay tunnel error (HTTP ${status || 502}).`
+              : status === 404
+                ? "The sink does not support regional quests yet."
+                : `Quest relay returned ${status}.`);
+          lastResult = { ok: false, status, error: message };
+          if (retryable && attempt + 1 < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, 900));
+            continue;
+          }
+          return lastResult;
+        }
+        if (!data || typeof data !== "object") {
+          lastResult = { ok: false, error: "Quest relay returned an unreadable response." };
+          if (!isGet && attempt + 1 < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, 700));
+            continue;
+          }
+          return lastResult;
+        }
+        return { ...data, ok: Boolean(data.ok) };
+      } catch (error) {
+        const aborted = error && error.name === "AbortError";
+        lastResult = {
+          ok: false,
+          error: aborted
+            ? "Regional relay timed out."
+            : "Could not reach the quest relay. Check your connection and try again.",
+        };
+        if (!isGet && !aborted && attempt + 1 < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 900));
+          continue;
+        }
+        return lastResult;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return lastResult || { ok: false, error: "Could not reach the quest relay." };
   }
 
   function sinkConfigPayload(cfg) {

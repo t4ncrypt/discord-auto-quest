@@ -486,7 +486,22 @@ function createRegionalService(options) {
     loading: null,
   };
   const pools = new Map();
+  // Enrollment must reuse the egress proxy that fetched the quest, because
+  // Discord binds traffic_metadata_sealed to the request IP.
+  const questPins = new Map();
   const stats = { scans: 0, enrolls: 0, lastError: "" };
+
+  function pruneQuestPins() {
+    const now = Date.now();
+    for (const [key, value] of questPins) {
+      if (!value || now - value.at > WORKING_TTL_MS) questPins.delete(key);
+    }
+    while (questPins.size > 5000) {
+      const oldest = questPins.keys().next().value;
+      if (oldest == null) break;
+      questPins.delete(oldest);
+    }
+  }
 
   async function fetchJson(url, timeoutMs) {
     const controller = new AbortController();
@@ -542,7 +557,7 @@ function createRegionalService(options) {
         const countries = (meta && meta.totals && meta.totals.countries) || {};
         const regions = [];
         for (const cc of Object.keys(countries)) {
-          if (!/^[A-Z]{2}$/.test(cc)) continue;
+          if (!/^[A-Z]{2}$/.test(cc) || cc === "ZZ") continue;
           const count = Number(countries[cc]) || 0;
           if (count <= 0) continue;
           regions.push({ id: cc, name: regionName(cc), count, self: cc === selfCountry });
@@ -653,9 +668,10 @@ function createRegionalService(options) {
     return true;
   }
 
-  function markDead(pool, url, reason) {
-    pool.dead.set(url, Date.now() + DEAD_TTL_MS);
-    pool.working.delete(url);
+  function markDead(pool, url, reason, delayMs) {
+    const ttl = Math.max(1000, Number(delayMs) || DEAD_TTL_MS);
+    pool.dead.set(url, Date.now() + ttl);
+    if (ttl >= DEAD_TTL_MS) pool.working.delete(url);
     if (pool.dead.size > 4000) {
       const cutoff = Date.now();
       for (const [key, until] of pool.dead) {
@@ -674,51 +690,201 @@ function createRegionalService(options) {
     pool.dead.delete(proxy.url);
   }
 
-  function usableResponse(response) {
-    if (!response) return false;
-    if (response.json && typeof response.json === "object") return true;
-    if (response.json !== null && response.json !== undefined) return true;
-    const type = String(response.headers["content-type"] || "").toLowerCase();
-    if (type.includes("application/json")) return true;
-    // A non-HTML 2xx/4xx body that is not Cloudflare's challenge page still
-    // means the tunnel reached Discord.
-    if (/^\s*</.test(response.text || "")) return false;
-    return response.status >= 200 && response.status < 500;
+  function isQuestListResponse(response) {
+    return Boolean(
+      response &&
+        response.status === 200 &&
+        response.json &&
+        typeof response.json === "object" &&
+        Array.isArray(response.json.quests),
+    );
   }
 
-  async function viaProxyPool(cc, requestOpts, budgetMs) {
+  function retryAfterMs(response) {
+    const json = response && response.json && typeof response.json === "object" ? response.json : {};
+    let seconds = Number(json.retry_after);
+    if (!Number.isFinite(seconds)) {
+      const headers = (response && response.headers) || {};
+      seconds = Number(headers["retry-after"] || headers["x-ratelimit-reset-after"]);
+    }
+    if (!Number.isFinite(seconds) || seconds <= 0) return 30000;
+    return Math.min(15 * 60 * 1000, Math.max(1000, Math.round(seconds * 1000)));
+  }
+
+  function isDiscordErrorJson(response) {
+    const json = response && response.json;
+    if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+    return (
+      typeof json.message === "string" ||
+      typeof json.code === "number" ||
+      typeof json.retry_after === "number"
+    );
+  }
+
+  function classifyDiscordResponse(response, mode) {
+    if (!response) return "invalid";
+    const status = Number(response.status) || 0;
+    const json = response.json;
+    const hasJson = Boolean(json && typeof json === "object");
+    if (mode === "scan") {
+      if (status === 200 && hasJson && Array.isArray(json.quests)) {
+        return json.quests.length > 0 ? "ok" : "empty";
+      }
+    } else if (status >= 200 && status < 300) {
+      // Discord's enroll endpoint normally answers 204 No Content (or 200
+      // with a JSON body); both mean the quest is accepted.
+      return "ok";
+    }
+    if (status === 401) return "unauthorized";
+    if (status === 429) return "ratelimit";
+    if (hasJson && isDiscordErrorJson(response)) {
+      if (status === 400 || status === 404 || status === 409 || status === 422) {
+        return mode === "enroll" ? "terminal" : "discord-error";
+      }
+      if (status >= 400 && status < 500) return "discord-error";
+    }
+    if (status >= 200 && status < 300) return "invalid";
+    if (status >= 500) return "gateway";
+    return "invalid";
+  }
+
+  function emptyFallbackScore(response) {
+    const json = (response && response.json) || {};
+    const excluded = Array.isArray(json.excluded_quests) ? json.excluded_quests.length : 0;
+    return excluded;
+  }
+
+  function parseProxyListSize(candidates) {
+    return Array.isArray(candidates) ? candidates.length : 0;
+  }
+
+  async function viaProxyPool(cc, requestOpts, budgetMs, options) {
+    const opts = options || {};
+    const mode = opts.mode === "enroll" ? "enroll" : "scan";
     const pool = getPool(cc);
     const started = Date.now();
     const deadline = started + budgetMs;
     const perProxy = PROXY_TIMEOUT_MS;
     let tried = 0;
     let lastFailure = "";
+    let fallback = null;
+    let rateLimited = null;
+    let discordError = null;
 
-    // Fast path: proxies that already reached Discord recently.
+    function resultFor(response, proxy, extra) {
+      return {
+        response,
+        proxy: proxyLabel(proxy),
+        proxyObj: proxy,
+        tried,
+        ms: Date.now() - started,
+        ...(extra || {}),
+      };
+    }
+
+    function handleSuccess(response, proxy) {
+      rememberWorking(pool, proxy, cc);
+      return resultFor(response, proxy, {
+        quests: mode === "scan" ? response.json.quests.length : undefined,
+        excluded:
+          mode === "scan" && Array.isArray(response.json.excluded_quests)
+            ? response.json.excluded_quests.length
+            : undefined,
+      });
+    }
+
+    // Fast path: the proxy pinned by the scan (for enroll), then proxies that
+    // recently returned a real Discord response. These are sequential so one
+    // account never fires concurrent burst requests at Discord.
     const now = Date.now();
     const working = Array.from(pool.working.values())
       .filter((entry) => now - entry.verifiedAt < WORKING_TTL_MS && !isDead(pool, entry.proxy.url))
-      .sort((a, b) => b.verifiedAt - a.verifiedAt)
-      .slice(0, 3);
+      .sort((a, b) => b.verifiedAt - a.verifiedAt);
+    const fast = [];
+    if (opts.preferredProxy) fast.push(opts.preferredProxy);
     for (const entry of working) {
+      if (fast.some((proxy) => proxy.url === entry.proxy.url)) continue;
+      fast.push(entry.proxy);
+      if (fast.length >= (mode === "enroll" ? 4 : 3)) break;
+    }
+    for (const proxy of fast) {
       if (Date.now() >= deadline - 1000) break;
+      if (isDead(pool, proxy.url) && proxy !== opts.preferredProxy) continue;
       tried += 1;
       try {
-        const response = await proxyRequest(entry.proxy, requestOpts, Math.min(perProxy, Math.max(1000, deadline - Date.now())));
-        if (usableResponse(response)) {
-          pool.working.set(entry.proxy.url, { ...entry, verifiedAt: Date.now() });
-          return { response, proxy: proxyLabel(entry.proxy), tried, ms: Date.now() - started };
+        const response = await proxyRequest(
+          proxy,
+          requestOpts,
+          Math.min(perProxy, Math.max(1000, deadline - Date.now())),
+        );
+        const kind = classifyDiscordResponse(response, mode);
+        if (kind === "ok") {
+          const out = handleSuccess(response, proxy);
+          log(
+            `regional ${cc}: ${mode} ok via ${proxyLabel(proxy)} (tried ${tried}, ${out.ms}ms, quests ${out.quests == null ? "-" : out.quests}, excluded ${out.excluded == null ? "-" : out.excluded})`,
+          );
+          return out;
+        }
+        if (kind === "empty") {
+          rememberWorking(pool, proxy, cc);
+          if (!fallback || emptyFallbackScore(response) > emptyFallbackScore(fallback.response)) {
+            fallback = { response, proxyObj: proxy, proxy: proxyLabel(proxy) };
+          }
+          continue;
+        }
+        if (kind === "unauthorized" || kind === "terminal") {
+          return resultFor(response, proxy);
+        }
+        if (kind === "ratelimit") {
+          rateLimited = { response, proxyObj: proxy, proxy: proxyLabel(proxy) };
+          markDead(pool, proxy.url, "", retryAfterMs(response));
+          lastFailure = `rate limited (HTTP 429, retry after ${Math.ceil(retryAfterMs(response) / 1000)}s)`;
+          continue;
+        }
+        if (kind === "discord-error") {
+          discordError = { response, proxyObj: proxy, proxy: proxyLabel(proxy) };
+          lastFailure = `Discord rejected request (HTTP ${response.status})`;
+          markDead(pool, proxy.url, "", 2 * 60 * 1000);
+          continue;
         }
         lastFailure = `unexpected HTTP ${response.status}`;
-        markDead(pool, entry.proxy.url, lastFailure);
+        markDead(pool, proxy.url, lastFailure);
       } catch (error) {
         lastFailure = (error && error.message) || String(error);
-        markDead(pool, entry.proxy.url, lastFailure);
+        markDead(pool, proxy.url, lastFailure);
       }
+    }
+
+    if (mode === "enroll" && fallback === null && rateLimited === null && discordError) {
+      return {
+        response: discordError.response,
+        proxy: discordError.proxy,
+        proxyObj: discordError.proxyObj,
+        tried,
+        ms: Date.now() - started,
+      };
     }
 
     const candidates = await loadCandidates(pool);
     if (!candidates.length) {
+      if (fallback) {
+        return {
+          response: fallback.response,
+          proxy: fallback.proxy,
+          proxyObj: fallback.proxyObj,
+          tried,
+          ms: Date.now() - started,
+        };
+      }
+      if (rateLimited) {
+        return {
+          response: rateLimited.response,
+          proxy: rateLimited.proxy,
+          proxyObj: rateLimited.proxyObj,
+          tried,
+          ms: Date.now() - started,
+        };
+      }
       const err = new Error(`no proxy list available for ${cc}`);
       err.code = "NO_PROXY";
       err.tried = tried;
@@ -727,6 +893,7 @@ function createRegionalService(options) {
 
     let batches = 0;
     let scanned = 0;
+    let emptyBatches = 0;
     while (batches < MAX_BATCHES && scanned < candidates.length && Date.now() < deadline - 1200) {
       // Take the next slice of live candidates, skipping known-dead ones.
       const batch = [];
@@ -739,6 +906,7 @@ function createRegionalService(options) {
         scanned += 1;
         if (isDead(pool, candidate.url)) continue;
         if (batch.some((item) => item.url === candidate.url)) continue;
+        if (opts.preferredProxy && candidate.url === opts.preferredProxy.url) continue;
         batch.push(candidate);
       }
       if (!batch.length) {
@@ -753,36 +921,131 @@ function createRegionalService(options) {
         batch.map(async (candidate) => {
           try {
             const response = await proxyRequest(candidate, requestOpts, attemptTimeout);
-            if (!usableResponse(response)) {
-              return { candidate, error: `unexpected HTTP ${response.status}`, response };
-            }
-            return { candidate, response };
+            return { candidate, response, kind: classifyDiscordResponse(response, mode) };
           } catch (error) {
-            return { candidate, error: (error && error.message) || String(error) };
+            return { candidate, error: (error && error.message) || String(error), kind: "network" };
           }
         }),
       );
-      const winners = [];
-      for (const result of results) {
-        if (result.response) {
-          rememberWorking(pool, result.candidate, pool.cc);
-          winners.push(result);
+
+      let bestOk = null;
+      let batchEmpty = null;
+      let batchRate = null;
+      let batchDiscordError = null;
+      let batchAuthOrTerminal = null;
+      for (const item of results) {
+        if (item.kind === "ok") {
+          if (mode === "enroll") {
+            bestOk = item;
+            break;
+          }
+          const quests = item.response.json.quests.length;
+          if (!bestOk || quests > bestOk.response.json.quests.length) bestOk = item;
+        } else if (item.kind === "empty") {
+          rememberWorking(pool, item.candidate, cc);
+          if (
+            !batchEmpty ||
+            emptyFallbackScore(item.response) > emptyFallbackScore(batchEmpty.response)
+          ) {
+            batchEmpty = item;
+          }
+        } else if (item.kind === "unauthorized" || item.kind === "terminal") {
+          // Remember it, but evaluate the full batch first: a dead/blocked
+          // proxy can return 401 while another proxy in the same batch works.
+          if (!batchAuthOrTerminal) batchAuthOrTerminal = item;
+        } else if (item.kind === "ratelimit") {
+          if (!batchRate) batchRate = item;
+          markDead(pool, item.candidate.url, "", retryAfterMs(item.response));
+        } else if (item.kind === "discord-error") {
+          if (!batchDiscordError) batchDiscordError = item;
+          lastFailure = `Discord rejected request (HTTP ${item.response.status})`;
+          markDead(pool, item.candidate.url, "", 2 * 60 * 1000);
+        } else if (item.kind === "gateway") {
+          lastFailure = `proxy gateway HTTP ${item.response.status}`;
+          markDead(pool, item.candidate.url, lastFailure, 2 * 60 * 1000);
         } else {
-          lastFailure = result.error || "failed";
-          markDead(pool, result.candidate.url, result.error);
+          lastFailure = item.error || `unexpected HTTP ${item.response && item.response.status}`;
+          markDead(pool, item.candidate.url, lastFailure);
         }
       }
-      if (winners.length) {
+      if (batchEmpty) {
+        emptyBatches += 1;
+        if (!fallback || emptyFallbackScore(batchEmpty.response) > emptyFallbackScore(fallback.response)) {
+          fallback = {
+            response: batchEmpty.response,
+            proxyObj: batchEmpty.candidate,
+            proxy: proxyLabel(batchEmpty.candidate),
+          };
+        }
+      }
+      if (bestOk) {
+        const proxied = handleSuccess(bestOk.response, bestOk.candidate);
         log(
-          `regional ${cc}: found ${winners.length} working prox${winners.length === 1 ? "y" : "ies"} in batch ${batches} (tried ${tried}, ${Date.now() - started}ms)`,
+          `regional ${cc}: ${mode} ok via ${proxied.proxy} in batch ${batches} (tried ${tried}, ${proxied.ms}ms, quests ${proxied.quests == null ? "-" : proxied.quests}, excluded ${proxied.excluded == null ? "-" : proxied.excluded})`,
         );
-        return {
-          response: winners[0].response,
-          proxy: proxyLabel(winners[0].candidate),
-          tried,
-          ms: Date.now() - started,
+        return proxied;
+      }
+      if (batchAuthOrTerminal && mode === "enroll") {
+        // Terminal enrollment answer (e.g. 400 already enrolled / expired).
+        return resultFor(batchAuthOrTerminal.response, batchAuthOrTerminal.candidate);
+      }
+      if (batchAuthOrTerminal && mode === "scan" && !batchEmpty) {
+        // Invalid token or terminal request error: another proxy will not help.
+        return resultFor(batchAuthOrTerminal.response, batchAuthOrTerminal.candidate);
+      }
+      if (batchRate && !batchRate.global && !rateLimited) {
+        rateLimited = {
+          response: batchRate.response,
+          proxyObj: batchRate.candidate,
+          proxy: proxyLabel(batchRate.candidate),
+        };
+        lastFailure = `rate limited (HTTP 429, retry after ${Math.ceil(retryAfterMs(batchRate.response) / 1000)}s)`;
+      }
+      if (mode === "enroll" && batchDiscordError && !batchEmpty && !batchRate) {
+        return resultFor(batchDiscordError.response, batchDiscordError.candidate);
+      }
+      if (batchRate && !rateLimited) {
+        rateLimited = {
+          response: batchRate.response,
+          proxyObj: batchRate.candidate,
+          proxy: proxyLabel(batchRate.candidate),
         };
       }
+      // A valid empty answer is retried through one more batch (Questa retries
+      // once); if still empty, the region genuinely has no active quests now.
+      if (fallback && emptyBatches >= 2) break;
+      if (fallback && batches >= 2 && emptyBatches >= 1) break;
+    }
+
+    if (fallback) {
+      log(
+        `regional ${cc}: ${mode} returned no active quests via ${fallback.proxy} (tried ${tried}, ${Date.now() - started}ms)`,
+      );
+      return {
+        response: fallback.response,
+        proxy: fallback.proxy,
+        proxyObj: fallback.proxyObj,
+        tried,
+        ms: Date.now() - started,
+      };
+    }
+    if (rateLimited) {
+      return {
+        response: rateLimited.response,
+        proxy: rateLimited.proxy,
+        proxyObj: rateLimited.proxyObj,
+        tried,
+        ms: Date.now() - started,
+      };
+    }
+    if (discordError) {
+      return {
+        response: discordError.response,
+        proxy: discordError.proxy,
+        proxyObj: discordError.proxyObj,
+        tried,
+        ms: Date.now() - started,
+      };
     }
 
     const err = new Error(
@@ -800,7 +1063,7 @@ function createRegionalService(options) {
       if (value == null) continue;
       const lower = key.toLowerCase();
       if (["host", "connection", "content-length", "content-type", "accept-encoding"].includes(lower)) continue;
-      headers[key] = String(value).replace(/[\r\n]+/g, " ").slice(0, 1024);
+      headers[key] = String(value).replace(/[\r\n]+/g, " ").slice(0, 16384);
     }
     if (!headers["User-Agent"]) headers["User-Agent"] = DEFAULT_USER_AGENT;
     if (!headers.Origin) headers.Origin = "https://discord.com";
@@ -809,7 +1072,8 @@ function createRegionalService(options) {
   }
 
   // Entry point: performs a Discord API request for a country. Returns
-  // { status, headers, text, json, proxy, ms }.
+  // { status, headers, text, json, proxy, ms }. Scans pin every returned quest
+  // to the proxy that fetched it so enrollment reuses the same egress IP.
   async function discordApi(country, input, budgetMs) {
     const cc = String(country || "").trim().toUpperCase();
     if (!/^[A-Z]{2}$/.test(cc)) throw new Error("invalid country code");
@@ -828,7 +1092,28 @@ function createRegionalService(options) {
       const response = await directRequest(requestOpts, budget);
       return { ...response, proxy: `direct (${selfCountry})`, ms: Date.now() - started };
     }
-    const result = await viaProxyPool(cc, requestOpts, budget);
+    const pathname = requestOpts.path.split("?")[0];
+    const isScan = /^\/api\/v9\/quests\/@me$/.test(pathname);
+    const enrollMatch = pathname.match(/^\/api\/v9\/quests\/(\d{5,25})\/enroll$/);
+    const pinKey = enrollMatch ? `${cc}:${enrollMatch[1]}` : "";
+    const pinned = pinKey ? questPins.get(pinKey) : null;
+    const result = await viaProxyPool(cc, requestOpts, budget, {
+      mode: enrollMatch ? "enroll" : "scan",
+      preferredProxy: pinned && pinned.proxy ? pinned.proxy : null,
+    });
+    if (isScan && isQuestListResponse(result.response)) {
+      const now = Date.now();
+      const quests = result.response.json.quests;
+      for (const quest of quests) {
+        if (quest && quest.id != null) {
+          questPins.set(`${cc}:${String(quest.id)}`, {
+            proxy: result.proxyObj,
+            at: now,
+          });
+        }
+      }
+      pruneQuestPins();
+    }
     return {
       ...result.response,
       proxy: result.proxy,

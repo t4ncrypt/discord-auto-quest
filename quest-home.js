@@ -87,7 +87,27 @@
   let regionMenuSig = "";
   let regional = loadRegionalCache();
   const regionalBusy = { regions: false, scan: false, enrollId: "" };
+  let regionalScanSeq = 0;
   let regionalStatus = { kind: "", text: "" };
+  // Real X-Super-Properties captured from Discord's own requests by collector.js.
+  // Sent with regional relay calls so they match the logged-in browser client.
+  let liveSuperProperties = "";
+  function setLiveSuperProperties(value) {
+    const cleaned = typeof value === "string" ? value.trim() : "";
+    if (/^[A-Za-z0-9+/=]{20,8192}$/.test(cleaned)) liveSuperProperties = cleaned;
+  }
+  try {
+    chrome.storage.local.get("tcqSuperProperties", (data) => {
+      if (data && data.tcqSuperProperties) setLiveSuperProperties(data.tcqSuperProperties);
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes && changes.tcqSuperProperties) {
+        setLiveSuperProperties(changes.tcqSuperProperties.newValue);
+      }
+    });
+  } catch (error) {
+    /* storage can be unavailable */
+  }
   let regionSig = "";
   let regionOptionsSig = "";
   let regionOptions = [];
@@ -454,23 +474,24 @@
 
   function buildRegionalSuperProperties(locale, userAgent) {
     try {
-      const match = String(userAgent || "").match(/(?:Chrome|Thorium)\/([\d.]+)/);
-      const browserVersion = match ? `${match[1]}.0.0.0` : "131.0.0.0";
       const ua = String(userAgent || "");
+      const match = ua.match(/(?:Chrome|Thorium)\/([\d.]+)/);
+      const browserVersion = match ? match[1] : "133.0.0.0";
       const os = /Windows/i.test(ua) ? "Windows" : /Mac OS X|Macintosh/i.test(ua) ? "Mac OS X" : "Linux";
       const info = {
         os,
-        browser: "Chrome",
+        browser: /Edg\//.test(ua) ? "Edge" : "Chrome",
         device: "",
         system_locale: locale,
         browser_user_agent: ua,
         browser_version: browserVersion,
-        os_version: "10",
+        os_version: /Windows/i.test(ua) ? "10" : "",
         referrer: "",
         referring_domain: "",
+        referrer_current: "",
+        referring_domain_current: "",
         release_channel: "stable",
-        client_build_number: 350000,
-        native_build_number: 1,
+        client_build_number: 652418,
         client_event_source: null,
       };
       return btoa(JSON.stringify(info));
@@ -490,7 +511,14 @@
       timezone = "UTC";
     }
     const payload = { token, userAgent, locale, timezone };
-    const superProperties = buildRegionalSuperProperties(locale, userAgent);
+    try {
+      const cookies = String(document.cookie || "").trim();
+      if (cookies) payload.cookies = cookies.slice(0, 8000);
+    } catch (error) {
+      /* cookies unavailable */
+    }
+    const superProperties =
+      liveSuperProperties || buildRegionalSuperProperties(locale, userAgent);
     if (superProperties) payload.superProperties = superProperties;
     return payload;
   }
@@ -580,10 +608,14 @@
   }
 
   function scanRegional() {
-    if (regionalBusy.scan || regionalBusy.enrollId) return;
+    if (regionalBusy.enrollId) return;
+    // Choosing another country supersedes an in-flight scan so rapid clicks
+    // never leave the widget stuck on an old "Scanning..." state.
+    const seq = ++regionalScanSeq;
     const country = effectiveRegionalCountry();
     const context = readRegionalContext();
     if (!context.token) {
+      regionalBusy.scan = false;
       setRegionalStatus("error", "Sign in to Discord first.");
       render();
       return;
@@ -596,16 +628,12 @@
       "/regional/scan",
       Object.assign({}, context, { country, budgetMs: 45000 }),
       (response) => {
+        if (seq !== regionalScanSeq) return;
         regionalBusy.scan = false;
         const at = Date.now();
         if (!response || !response.ok) {
           const error = (response && response.error) || "Regional scan failed.";
-          const previous = regional.results[country];
-          regional.results[country] = {
-            at: previous ? previous.at : 0,
-            quests: (previous && previous.quests) || [],
-            error,
-          };
+          regional.results[country] = { at, quests: [], error };
           setRegionalStatus("error", error);
           saveRegionalCache();
           render();
@@ -619,11 +647,29 @@
             return !expiresAt || expiresAt > Date.now();
           })
           .slice(0, REGIONAL_RESULTS_LIMIT);
-        regional.results[country] = { at, quests, error: "" };
-        setRegionalStatus(
-          quests.length ? "ok" : "",
-          quests.length ? `${quests.length} quest${quests.length === 1 ? "" : "s"} found.` : "",
-        );
+        regional.results[country] = {
+          at,
+          quests,
+          error: "",
+          excluded: Number(response.excluded) || 0,
+          gates: response.gates || null,
+        };
+        const excluded = Number(response.excluded) || 0;
+        const gates = response.gates || {};
+        if (gates.questAccessSuspendedUntil) {
+          setRegionalStatus("error", "Quest access is suspended for this account.");
+        } else if (gates.questEnrollmentBlockedUntil) {
+          setRegionalStatus("error", "Quest enrollment is temporarily blocked.");
+        } else if (quests.length) {
+          setRegionalStatus(
+            "ok",
+            `${quests.length} quest${quests.length === 1 ? "" : "s"} found.`,
+          );
+        } else if (excluded > 0) {
+          setRegionalStatus("ok", `No quests available (${excluded} excluded).`);
+        } else {
+          setRegionalStatus("", "");
+        }
         pruneRegional(regional);
         saveRegionalCache();
         render();
@@ -752,10 +798,14 @@
   function shortRelayError(error) {
     const text = String(error || "").trim();
     if (!text) return "Failed.";
-    if (/reach the quest relay|Failed to fetch|NetworkError|timed out/i.test(text)) return "Relay unreachable.";
-    if (/no .*prox|proxy/i.test(text)) return "No working proxy.";
-    if (/token/i.test(text)) return "Sign in to Discord first.";
+    if (/no .*prox|proxy/i.test(text)) return "No working proxy right now.";
+    if (/reach the quest relay|Failed to fetch|NetworkError|timed out|tunnel error|relay returned|bad gateway|5\d\d/i.test(text)) {
+      return "Relay busy, try again.";
+    }
+    if (/token|unauthorized|sign in|401/i.test(text)) return "Sign in to Discord first.";
     if (/rate|429/i.test(text)) return "Discord rate limit.";
+    if (/suspended/i.test(text)) return "Quest access suspended.";
+    if (/blocked/i.test(text)) return "Enrollment blocked.";
     if (/invalid country|invalid quest/i.test(text)) return "Bad request.";
     return text.length > 56 ? `${text.slice(0, 53)}...` : text;
   }
