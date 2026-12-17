@@ -689,6 +689,12 @@
         try {
           const raw = JSON.parse(localStorage.getItem(REGIONAL_CACHE_KEY) || "null");
           if (!raw || typeof raw !== "object") return state;
+          // Old caches have no health/quest-dot metadata; force one catalog
+          // refresh so dead regions disappear and dots appear right away.
+          if (raw.regionsVersion !== 2) {
+            raw.regions = [];
+            raw.regionsAt = 0;
+          }
           if (Array.isArray(raw.regions)) {
             state.regions = raw.regions
               .filter((row) => row && isCountryCode(row.id))
@@ -697,6 +703,9 @@
                 name: typeof row.name === "string" && row.name ? row.name : countryLabel(row.id),
                 count: Number(row.count) || 0,
                 self: Boolean(row.self),
+                actionable: Number(row.actionable) || 0,
+                hasQuests: row.hasQuests === true,
+                failed: row.failed === true,
               }));
           }
           if (Number.isFinite(raw.regionsAt)) state.regionsAt = raw.regionsAt;
@@ -784,6 +793,7 @@
             REGIONAL_CACHE_KEY,
             JSON.stringify({
               version: 1,
+              regionsVersion: 2,
               savedAt: Date.now(),
               regions: NS.regional.regions,
               regionsAt: NS.regional.regionsAt,
@@ -800,14 +810,15 @@
     
       function regionalCountryList() {
         const source = NS.regional.regions.length ? NS.regional.regions : REGIONAL_FALLBACK_COUNTRIES;
-        const list = source.map((row) => Object.assign({}, row));
-        if (NS.regional.country && !list.some((row) => row.id === NS.regional.country)) {
-          list.push({
-            id: NS.regional.country,
-            name: countryLabel(NS.regional.country),
-            count: 0,
-            self: NS.regional.country === NS.regional.selfCountry,
-          });
+        const list = source.filter((row) => row && !row.failed).map((row) => Object.assign({}, row));
+        const self = NS.isCountryCode(NS.regional.selfCountry) ? NS.regional.selfCountry : "";
+        if (self && !list.some((row) => row.id === self)) {
+          const cached = NS.regional.regions.find((row) => row && row.id === self);
+          list.unshift(
+            cached
+              ? Object.assign({}, cached, { failed: false })
+              : { id: self, name: countryLabel(self), count: 0, self: true, actionable: 0, hasQuests: false },
+          );
         }
         return list;
       }
@@ -815,9 +826,8 @@
       function effectiveRegionalCountry() {
         const list = regionalCountryList();
         if (NS.regional.country && list.some((row) => row.id === NS.regional.country)) return NS.regional.country;
-        if (NS.regional.selfCountry && list.some((row) => row.id === NS.regional.selfCountry)) {
-          return NS.regional.selfCountry;
-        }
+        const self = NS.isCountryCode(NS.regional.selfCountry) ? NS.regional.selfCountry : "";
+        if (self && list.some((row) => row.id === self)) return self;
         return list[0] ? list[0].id : "US";
       }
     
@@ -1029,16 +1039,42 @@
               name: typeof row.name === "string" && row.name ? row.name : NS.countryLabel(row.id),
               count: Number(row.count) || 0,
               self: Boolean(row.self),
+              actionable: Number(row.actionable) || 0,
+              hasQuests: row.hasQuests === true,
+              failed: row.failed === true,
             }));
           if (regions.length) {
             NS.regional.regions = regions;
             NS.regional.regionsAt = Date.now();
           }
           if (NS.isCountryCode(response.selfCountry)) NS.regional.selfCountry = response.selfCountry;
+          const visible = NS.regionalCountryList();
+          if (NS.regional.country && !visible.some((row) => row.id === NS.regional.country)) {
+            NS.regional.country = NS.effectiveRegionalCountry();
+          }
           setRegionalStatus(regions.length ? "" : "error", regions.length ? "" : "No countries right now.");
           NS.saveRegionalCache();
           if (NS.els) NS.render();
         });
+      }
+    
+      function markRegionFailed(country) {
+        const row = NS.regional.regions.find((item) => item && item.id === country);
+        if (!row) return;
+        row.failed = true;
+        row.hasQuests = false;
+        row.actionable = 0;
+        NS.regionOptionsSig = "";
+        NS.regionSig = "";
+      }
+    
+      function markRegionHasQuests(country, count) {
+        const row = NS.regional.regions.find((item) => item && item.id === country);
+        if (!row) return;
+        row.failed = false;
+        row.hasQuests = count > 0;
+        row.actionable = count;
+        NS.regionOptionsSig = "";
       }
     
       function scanRegional() {
@@ -1068,6 +1104,12 @@
             if (!response || !response.ok) {
               const error = (response && response.error) || "Regional scan failed.";
               NS.regional.results[country] = { at, quests: [], error };
+              const noProxy = /no .*prox|proxy/i.test(error);
+              if (noProxy) markRegionFailed(country);
+              if (noProxy && country !== NS.regional.selfCountry) {
+                NS.regional.country = NS.effectiveRegionalCountry();
+                NS.regionMenuOpen = false;
+              }
               setRegionalStatus("error", error);
               NS.saveRegionalCache();
               NS.render();
@@ -1120,6 +1162,10 @@
             } else {
               setRegionalStatus("", "");
             }
+            markRegionHasQuests(
+              country,
+              gates.questAccessSuspendedUntil || gates.questEnrollmentBlockedUntil ? 0 : activeCount,
+            );
             NS.pruneRegional(NS.regional);
             NS.saveRegionalCache();
             NS.render();
@@ -1175,6 +1221,12 @@
               excluded: Number(response.excluded) || 0,
               gates: response.gates || null,
             };
+            const selfCount = available.filter(
+              (quest) =>
+                !NS.regionalStatusInfo(quest).completed &&
+                NS.REGIONAL_TASKS.includes(NS.regionalTaskType(quest)),
+            ).length;
+            markRegionHasQuests(self, selfCount);
             NS.saveRegionalCache();
             NS.render();
           },
@@ -1266,7 +1318,26 @@
             NS.regionalBusy.enrollId = "";
             if (!response || !response.ok) {
               const error = (response && response.error) || "Regional enrollment failed.";
+              if (/unknown quest|quest .*not found|no longer available|100280/i.test(error)) {
+                const row = NS.regional.results[country];
+                if (row && Array.isArray(row.quests)) {
+                  row.quests = row.quests.filter((item) => String(item.id) !== String(quest.id));
+                  const remaining = row.quests.filter(
+                    (item) =>
+                      !NS.regionalStatusInfo(item).completed &&
+                      NS.REGIONAL_TASKS.includes(NS.regionalTaskType(item)),
+                  ).length;
+                  markRegionHasQuests(country, remaining);
+                  NS.regionSig = "";
+                }
+                setRegionalStatus("error", "Quest no longer available.");
+                NS.saveRegionalCache();
+                NS.render();
+                return;
+              }
+              if (/no .*prox|proxy/i.test(error)) markRegionFailed(country);
               setRegionalStatus("error", error);
+              NS.saveRegionalCache();
               NS.render();
               return;
             }
@@ -1370,6 +1441,9 @@
         if (/rate|429/i.test(text)) return "Discord rate limit.";
         if (/suspended/i.test(text)) return "Quest access suspended.";
         if (/blocked/i.test(text)) return "Enrollment blocked.";
+        if (/unknown quest|quest .*not found|no longer available|100280/i.test(text)) {
+          return "Quest no longer available.";
+        }
         if (/invalid country|invalid quest/i.test(text)) return "Bad request.";
         return text.length > 56 ? `${text.slice(0, 53)}...` : text;
       }
@@ -1420,6 +1494,7 @@
         const loading = NS.regionalBusy.regions && NS.regional.regions.length === 0;
         const list = rawList.slice().sort((a, b) => {
           if (a.self !== b.self) return a.self ? -1 : 1;
+          if (Boolean(a.hasQuests) !== Boolean(b.hasQuests)) return a.hasQuests ? -1 : 1;
           return a.name.localeCompare(b.name);
         });
         const rect = NS.els.regionBtn.getBoundingClientRect();
@@ -1437,7 +1512,7 @@
           selected,
           query,
           loading ? "1" : "0",
-          list.map((row) => `${row.id}:${row.name}`).join("|"),
+          list.map((row) => `${row.id}:${row.name}:${row.hasQuests ? row.actionable || 1 : 0}`).join("|"),
         ].join("~");
         if (sig === NS.regionMenuSig) return;
         NS.regionMenuSig = sig;
@@ -1471,6 +1546,17 @@
           }
           item.appendChild(flagIcon(row.id, "tcq-flag"));
           item.appendChild(el("span", "tcq-region-menu-name", row.name));
+          if (row.hasQuests) {
+            const label =
+              row.actionable > 0
+                ? `${row.actionable} active quest${row.actionable === 1 ? "" : "s"} available`
+                : "Active quests available";
+            const dot = el("span", "tcq-region-dot");
+            dot.title = label;
+            dot.setAttribute("role", "img");
+            dot.setAttribute("aria-label", label);
+            item.appendChild(dot);
+          }
           item.addEventListener("click", () => {
             NS.regionSearch = "";
             if (NS.els && NS.els.regionSearchInput) NS.els.regionSearchInput.value = "";
@@ -3263,7 +3349,7 @@
 
   if (window.__TCQ_ENGINE_INJECTED__) {
     window.__TCQ_ENGINE_INJECTED__ = false;
-    window.__QUEST_VERSION = "1.9.3";
+    window.__QUEST_VERSION = "1.9.4";
     (function () {
       "use strict";
       const NS = {};

@@ -8,6 +8,8 @@
 const net = require("net");
 const tls = require("tls");
 const zlib = require("zlib");
+const fs = require("fs");
+const path = require("path");
 
 const DISCORD_HOST = "discord.com";
 const DISCORD_PORT = 443;
@@ -26,6 +28,81 @@ const PROXY_TIMEOUT_MS = 8000;
 const LIST_TIMEOUT_MS = 12000;
 const BATCH_SIZE = 24;
 const MAX_BATCHES = 6;
+// Regions with fewer proxies than this almost always fail on free lists and
+// are hidden from the picker instead of producing "no working proxy" errors.
+const MIN_PROXY_COUNT = 5;
+// A scan/enroll failure hides the region for a while unless a newer scan works.
+const REGION_FAIL_COOLDOWN_MS = 30 * 60 * 1000;
+const REGIONAL_TASKS = new Set([
+  "WATCH_VIDEO",
+  "WATCH_VIDEO_ON_MOBILE",
+  "PLAY_ON_DESKTOP",
+  "STREAM_ON_DESKTOP",
+  "PLAY_ACTIVITY",
+  "ACHIEVEMENT_IN_ACTIVITY",
+]);
+
+function parseExpiryMs(quest) {
+  if (!quest || typeof quest !== "object") return 0;
+  const config = quest.config && typeof quest.config === "object" ? quest.config : {};
+  const raw = config.expiresAt || config.expires_at || quest.expires_at || quest.expiresAt || null;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw < 1e12 ? raw * 1000 : raw;
+  if (typeof raw === "string" && raw) {
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+function questTaskTypes(quest) {
+  const config = quest && quest.config && typeof quest.config === "object" ? quest.config : {};
+  const taskConfig =
+    config.task_config_v2 || config.taskConfigV2 || config.task_config || config.taskConfig || {};
+  const tasks = taskConfig && typeof taskConfig.tasks === "object" ? taskConfig.tasks : {};
+  return Object.keys(tasks);
+}
+
+// Counts active, supported, not-yet-completed quests for the region dots.
+function summarizeQuests(quests) {
+  const now = Date.now();
+  let actionable = 0;
+  let total = 0;
+  for (const quest of Array.isArray(quests) ? quests : []) {
+    if (!quest || typeof quest !== "object") continue;
+    total += 1;
+    const status = quest.user_status || quest.userStatus || {};
+    if (status.claimed_at || status.claimedAt || status.completed_at || status.completedAt) continue;
+    const expiresAt = parseExpiryMs(quest);
+    if (expiresAt && expiresAt <= now) continue;
+    if (!questTaskTypes(quest).some((type) => REGIONAL_TASKS.has(type))) continue;
+    actionable += 1;
+  }
+  return { actionable, total };
+}
+
+function defaultRegionStateFile() {
+  if (process.env.REGION_STATE_FILE) return process.env.REGION_STATE_FILE;
+  try {
+    const runDir = path.join(__dirname, "..", "run");
+    if (fs.existsSync(runDir)) return path.join(runDir, "region-state.json");
+  } catch (error) {
+    /* no run dir */
+  }
+  return "";
+}
+
+function loadRegionState(file) {
+  if (!file) return { regions: {} };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (parsed && typeof parsed === "object" && parsed.regions && typeof parsed.regions === "object") {
+      return { regions: parsed.regions };
+    }
+  } catch (error) {
+    /* missing/corrupt state starts fresh */
+  }
+  return { regions: {} };
+}
 
 // Used when the proxifly catalog cannot be fetched (GitHub raw hiccup).
 const FALLBACK_COUNTRIES = (
@@ -490,6 +567,43 @@ function createRegionalService(options) {
   // Discord binds traffic_metadata_sealed to the request IP.
   const questPins = new Map();
   const stats = { scans: 0, enrolls: 0, lastError: "" };
+  const stateFile = opts.stateFile != null ? opts.stateFile : defaultRegionStateFile();
+  const regionState = loadRegionState(stateFile);
+  const savedRegions = regionState.regions;
+  let saveTimer = null;
+
+  function flushRegionState() {
+    saveTimer = null;
+    if (!stateFile) return;
+    try {
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({ updatedAt: Date.now(), regions: savedRegions }),
+        "utf8",
+      );
+    } catch (error) {
+      /* best effort persistence */
+    }
+  }
+
+  function scheduleRegionStateSave() {
+    if (!stateFile || saveTimer) return;
+    saveTimer = setTimeout(flushRegionState, 1500);
+    if (saveTimer && typeof saveTimer.unref === "function") saveTimer.unref();
+  }
+
+  function savePoolState(pool) {
+    if (!pool || !pool.cc) return;
+    savedRegions[pool.cc] = {
+      lastSuccessAt: Number(pool.lastSuccessAt) || 0,
+      lastFailureAt: Number(pool.lastFailureAt) || 0,
+      lastFailureCode: typeof pool.lastFailureCode === "string" ? pool.lastFailureCode : "",
+      lastActionable: Number.isFinite(pool.lastActionable) ? pool.lastActionable : -1,
+      lastActionableAt: Number(pool.lastActionableAt) || 0,
+      lastScanAt: Number(pool.lastScanAt) || 0,
+    };
+    scheduleRegionStateSave();
+  }
 
   function pruneQuestPins() {
     const now = Date.now();
@@ -542,14 +656,52 @@ function createRegionalService(options) {
       .sort((a, b) => Number(b.self) - Number(a.self) || a.name.localeCompare(b.name));
   }
 
+  function isRegionFailed(cc) {
+    const saved = savedRegions[cc];
+    if (!saved) return false;
+    const failedAt = Number(saved.lastFailureAt) || 0;
+    const succeededAt = Number(saved.lastSuccessAt) || 0;
+    return failedAt > succeededAt && Date.now() - failedAt < REGION_FAIL_COOLDOWN_MS;
+  }
+
+  function annotateRegion(row) {
+    const cc = row.id;
+    const saved = savedRegions[cc] || {};
+    const failed = isRegionFailed(cc);
+    const actionable = !failed && Number(saved.lastActionable) > 0 ? Number(saved.lastActionable) : 0;
+    const working =
+      cc === selfCountry ||
+      (!failed &&
+        (Boolean(pools.get(cc) && pools.get(cc).working.size) ||
+          (Number(saved.lastSuccessAt) > 0 && Number(saved.lastSuccessAt) >= Number(saved.lastFailureAt))));
+    return {
+      ...row,
+      actionable,
+      hasQuests: actionable > 0,
+      failed,
+      working,
+    };
+  }
+
+  function annotateRegions() {
+    return catalog.regions.map(annotateRegion).sort(compareRegions);
+  }
+
+  function compareRegions(a, b) {
+    if (Boolean(a.self) !== Boolean(b.self)) return a.self ? -1 : 1;
+    if (Boolean(a.hasQuests) !== Boolean(b.hasQuests)) return a.hasQuests ? -1 : 1;
+    if (a.failed !== b.failed) return a.failed ? 1 : -1;
+    return a.name.localeCompare(b.name);
+  }
+
   async function getRegions(force) {
     const now = Date.now();
     if (!force && catalog.regions.length && now - catalog.at < CATALOG_TTL_MS) {
-      return { regions: catalog.regions, timestamp: catalog.timestamp, cached: true };
+      return { regions: annotateRegions(), timestamp: catalog.timestamp, cached: true };
     }
     if (catalog.loading) return catalog.loading;
     if (!force && catalog.failedAt && now - catalog.failedAt < CATALOG_RETRY_MS && catalog.regions.length) {
-      return { regions: catalog.regions, timestamp: catalog.timestamp, cached: true };
+      return { regions: annotateRegions(), timestamp: catalog.timestamp, cached: true };
     }
     catalog.loading = (async () => {
       try {
@@ -558,15 +710,14 @@ function createRegionalService(options) {
         const regions = [];
         for (const cc of Object.keys(countries)) {
           if (!/^[A-Z]{2}$/.test(cc) || cc === "ZZ") continue;
+          if (cc === selfCountry) continue;
           const count = Number(countries[cc]) || 0;
-          if (count <= 0) continue;
-          regions.push({ id: cc, name: regionName(cc), count, self: cc === selfCountry });
+          if (count < MIN_PROXY_COUNT) continue;
+          regions.push({ id: cc, name: regionName(cc), count, self: false });
         }
-        if (!regions.some((region) => region.id === selfCountry)) {
-          regions.push({ id: selfCountry, name: regionName(selfCountry), count: 0, self: true });
-        }
-        regions.sort((a, b) => Number(b.self) - Number(a.self) || a.name.localeCompare(b.name));
-        catalog.regions = regions;
+        regions.push({ id: selfCountry, name: regionName(selfCountry), count: Number(countries[selfCountry]) || 0, self: true });
+        catalog.rawRegions = regions.map((row) => ({ id: row.id, name: row.name, count: row.count, self: row.self }));
+        catalog.regions = regions.map(annotateRegion).sort(compareRegions);
         catalog.at = Date.now();
         catalog.timestamp = (meta && meta.timestamp) || null;
         catalog.failedAt = 0;
@@ -574,7 +725,7 @@ function createRegionalService(options) {
         catalog.failedAt = Date.now();
         log(`region catalog fetch failed: ${error.message}`);
         if (!catalog.regions.length) {
-          catalog.regions = fallbackRegions();
+          catalog.regions = fallbackRegions().map(annotateRegion);
           catalog.at = Date.now() - CATALOG_TTL_MS + 5 * 60 * 1000;
         }
       } finally {
@@ -598,6 +749,14 @@ function createRegionalService(options) {
         dead: new Map(),
         cursor: 0,
         lastTried: 0,
+        lastSuccessAt: Number((savedRegions[cc] && savedRegions[cc].lastSuccessAt) || 0),
+        lastFailureAt: Number((savedRegions[cc] && savedRegions[cc].lastFailureAt) || 0),
+        lastFailureCode: String((savedRegions[cc] && savedRegions[cc].lastFailureCode) || ""),
+        lastActionable: Number.isFinite(savedRegions[cc] && savedRegions[cc].lastActionable)
+          ? savedRegions[cc].lastActionable
+          : -1,
+        lastActionableAt: Number((savedRegions[cc] && savedRegions[cc].lastActionableAt) || 0),
+        lastScanAt: Number((savedRegions[cc] && savedRegions[cc].lastScanAt) || 0),
       };
       pools.set(cc, pool);
     }
@@ -688,6 +847,9 @@ function createRegionalService(options) {
       egress: egress || null,
     });
     pool.dead.delete(proxy.url);
+    pool.lastSuccessAt = Date.now();
+    pool.lastFailureCode = "";
+    savePoolState(pool);
   }
 
   function isQuestListResponse(response) {
@@ -885,6 +1047,9 @@ function createRegionalService(options) {
           ms: Date.now() - started,
         };
       }
+      pool.lastFailureAt = Date.now();
+      pool.lastFailureCode = "EMPTY_PROXY_LIST";
+      savePoolState(pool);
       const err = new Error(`no proxy list available for ${cc}`);
       err.code = "NO_PROXY";
       err.tried = tried;
@@ -1048,6 +1213,9 @@ function createRegionalService(options) {
       };
     }
 
+    pool.lastFailureAt = Date.now();
+    pool.lastFailureCode = "NO_PROXY";
+    savePoolState(pool);
     const err = new Error(
       `no working proxy for ${cc} right now (tried ${tried}${lastFailure ? `; last: ${lastFailure}` : ""})`,
     );
@@ -1090,6 +1258,16 @@ function createRegionalService(options) {
     const started = Date.now();
     if (cc === selfCountry) {
       const response = await directRequest(requestOpts, budget);
+      const selfPool = getPool(cc);
+      selfPool.lastSuccessAt = Date.now();
+      const pathname = requestOpts.path.split("?")[0];
+      if (/^\/api\/v9\/quests\/@me$/.test(pathname) && isQuestListResponse(response)) {
+        const summary = summarizeQuests(response.json.quests);
+        selfPool.lastActionable = summary.actionable;
+        selfPool.lastActionableAt = Date.now();
+        selfPool.lastScanAt = Date.now();
+        savePoolState(selfPool);
+      }
       return { ...response, proxy: `direct (${selfCountry})`, ms: Date.now() - started };
     }
     const pathname = requestOpts.path.split("?")[0];
@@ -1113,6 +1291,13 @@ function createRegionalService(options) {
         }
       }
       pruneQuestPins();
+      const pool = getPool(cc);
+      const summary = summarizeQuests(quests);
+      pool.lastSuccessAt = now;
+      pool.lastActionable = summary.actionable;
+      pool.lastActionableAt = now;
+      pool.lastScanAt = now;
+      savePoolState(pool);
     }
     return {
       ...result.response,
@@ -1151,11 +1336,12 @@ function createRegionalService(options) {
     getRegions,
     discordApi,
     status,
+    flushRegionState,
   };
 }
 
 module.exports = {
   createRegionalService,
   // exported for tests
-  _internals: { parseProxyUrl, parseHttpResponse, decodeChunked, openTunnel, proxyRequest },
+  _internals: { parseProxyUrl, parseHttpResponse, decodeChunked, openTunnel, proxyRequest, summarizeQuests },
 };

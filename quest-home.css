@@ -807,6 +807,15 @@
   white-space: nowrap;
 }
 
+.tcq-region-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3ba55d;
+  box-shadow: 0 0 0 2px rgba(59, 165, 93, 0.2);
+}
+
 .tcq-region-menu-empty {
   padding: 18px 10px;
   color: #6d727a;
