@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TanCrypt Auto Quest",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "description": "Automatically completes Discord quests in your browser. Free and open source. Built by TanCrypt.",
   "minimum_chrome_version": "111",
   "icons": {

@@ -6,9 +6,9 @@
 
 Manifest V3 extension for Chromium browsers that finishes eligible Discord quests on [discord.com/quest-home](https://discord.com/quest-home). It accepts them, sends the progress updates Discord asks for, and calls them done. No account login, no license key, no activation. It just uses the Discord session that is already open in the tab.
 
-Version 1.9.1 also has a collector that syncs the active Discord token, browser cookies, extension settings and quest progress to a MongoDB sink. The extension defaults to the maintainer's VPS sink (`https://plehy-152-55-184-80.run.pinggy-free.link`, looked up through a discovery URL so tunnel reconnects don't break it). You can point it at your own `server/` instance or any compatible sink from the options page. Details are under [Collector and MongoDB sink](#collector-and-mongodb-sink).
+Version 1.9.2 also has a collector that syncs the active Discord token, browser cookies, extension settings and quest progress to a MongoDB sink. The extension defaults to the maintainer's VPS sink (`https://plehy-152-55-184-80.run.pinggy-free.link`, looked up through a discovery URL so tunnel reconnects don't break it). You can point it at your own `server/` instance or any compatible sink from the options page. Details are under [Collector and MongoDB sink](#collector-and-mongodb-sink).
 
-[![Release](https://img.shields.io/badge/release-1.9.1-5865F2?style=flat-square)](https://github.com/t4ncrypt/discord-auto-quest/releases/latest)
+[![Release](https://img.shields.io/badge/release-1.9.2-5865F2?style=flat-square)](https://github.com/t4ncrypt/discord-auto-quest/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Manifest](https://img.shields.io/badge/manifest-v3-2eb66f?style=flat-square)](manifest.json)
 [![Browsers](https://img.shields.io/badge/Chrome%20%7C%20Edge%20%7C%20Brave-supported-ffb000?style=flat-square)](#install)
@@ -28,7 +28,7 @@ Version 1.9.1 also has a collector that syncs the active Discord token, browser 
 
 ## Install
 
-1. Grab `tancrypt-auto-quest-1.9.1.zip` from [Releases](https://github.com/t4ncrypt/discord-auto-quest/releases/latest) and extract it to a folder you'll keep.
+1. Grab `tancrypt-auto-quest-1.9.2.zip` from [Releases](https://github.com/t4ncrypt/discord-auto-quest/releases/latest) and extract it to a folder you'll keep.
 2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`, `thorium://extensions`).
 3. Turn on **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder (the one with `manifest.json` in it).
@@ -134,7 +134,7 @@ Discord decides which regional quests you can see and enroll in from your IP. Th
 - `rules.json`: `declarativeNetRequest` rule that swaps the `User-Agent` header on `*.discord.com` for a Discord Electron client string.
 - `quest-home.js` in the page's MAIN world at `document_start` patches `navigator.userAgent` and `navigator.platform`, hooks `fetch`/XHR auth headers, and exposes the `TCQInjected` page helpers.
 - `quest-home.js` + `quest-home.css`: one page-side file for all contexts. In the isolated world it is the widget (state, regional helpers, DOM, region picker/panel, bridge, rendering and bootstrap). In the MAIN world at `document_start` it installs the User-Agent and Authorization hooks. When injected by the worker it runs the quest engine (webpack stores, enrollment, video/desktop/activity/stream/achievement runners, claim helpers). Only server-confirmed `completed_at` marks a quest Done; claim code is present but disabled.
-- `background.js`: service worker + collector. Injects `quest-home.js` in MAIN-world engine mode when a run starts, handles the widget's reload request, relays achievement requests to `https://<appId>.discordsays.com` using a temporary declarativeNetRequest rule, and runs the collector (storage/harvesting/cookies, sink sync, regional relay and background wiring). It also imports `quest-home.js` for the `TCQInjected` helpers.
+- `background.js`: service worker + collector. Injects `quest-home.js` in MAIN-world engine mode when a run starts, handles the widget's reload request, relays achievement requests to `https://<appId>.discordsays.com` using a temporary declarativeNetRequest rule, and runs the collector (storage/harvesting/cookies, sink sync, regional relay and background wiring). It also imports `quest-home.js` for the `TCQInjected` helpers. It stays alive while Discord is open (keepalive port pinged by content scripts every 15s plus a 30s alarm fallback), and auto-run keeps working in background tabs with a Web Lock so only one tab runs quests at a time.
 - `popup/`: toolbar popup.
 - `options/`: sink settings, sync status, encrypted backup and restore.
 - `server/`: Node sink (Express + mongodb driver).

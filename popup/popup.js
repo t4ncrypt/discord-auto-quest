@@ -36,7 +36,6 @@
   const activeHost = $("activeHost");
   const btnRefresh = $("btnRefresh");
   const refreshIcon = btnRefresh.querySelector(".refresh-icon");
-  const btnOpenDiscord = $("btnOpenDiscord");
   const openDiscordBtn = $("open-discord");
   const btnFocusTab = $("btnFocusTab");
   const btnRunQuests = $("btnRunQuests");
@@ -356,7 +355,6 @@
   const handleOpen = () => {
     openQuestHome();
   };
-  btnOpenDiscord.addEventListener("click", handleOpen);
   openDiscordBtn.addEventListener("click", handleOpen);
 
   btnFocusTab.addEventListener("click", async () => {

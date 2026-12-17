@@ -1,5 +1,64 @@
 importScripts('quest-home.js');
 
+// Keep the MV3 service worker alive while any Discord tab is open. Content
+// scripts hold a long-lived port and ping it every 15s; Chrome resets the
+// worker idle timer on each message. The alarm is a fallback wake-up for when
+// no tab is connected.
+const TCQ_KEEPALIVE_ALARM = 'tcqKeepAlive';
+const tcqKeepAlivePorts = new Set();
+globalThis.__TCQKeepAlivePorts = tcqKeepAlivePorts;
+
+function ensureKeepAliveAlarm() {
+  try {
+    chrome.alarms.create(TCQ_KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  } catch (error) {
+    try {
+      chrome.alarms.create(TCQ_KEEPALIVE_ALARM, { periodInMinutes: 1 });
+    } catch (inner) {
+      /* alarms permission missing on stripped builds */
+    }
+  }
+}
+
+try {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== 'tcq-keepalive') return;
+    tcqKeepAlivePorts.add(port);
+    port.onMessage.addListener((message) => {
+      if (!message || message.type !== 'ping') return;
+      try {
+        port.postMessage({ type: 'pong', at: Date.now() });
+      } catch (error) {
+        /* port closed */
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      tcqKeepAlivePorts.delete(port);
+      try {
+        void chrome.runtime.lastError;
+      } catch (error) {
+        /* ignore */
+      }
+    });
+  });
+
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (!alarm || alarm.name !== TCQ_KEEPALIVE_ALARM) return;
+    try {
+      chrome.runtime.getPlatformInfo(() => void chrome.runtime.lastError);
+    } catch (error) {
+      /* ignore */
+    }
+  });
+
+  chrome.runtime.onStartup.addListener(ensureKeepAliveAlarm);
+  chrome.runtime.onInstalled.addListener(ensureKeepAliveAlarm);
+} catch (error) {
+  /* stripped build */
+}
+
+ensureKeepAliveAlarm();
+
 // Collector is bundled into the service worker so there are fewer extension files.
 (function () {
   "use strict";

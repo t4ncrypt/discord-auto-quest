@@ -226,6 +226,12 @@
       NS.dragState = null;
       NS.autoRunTimer = null;
       NS.autoRunPath = null;
+      NS.lockRetryTimer = null;
+      NS.runLockHeld = false;
+      NS.runLockPending = false;
+      NS.releaseRunLock = null;
+      NS.keepAlivePort = null;
+      NS.keepAliveStarted = false;
       NS.reloadInProgress = false;
       // The position the user dragged the widget to. It stays the anchor when the
       // panel is expanded/collapsed, even if the larger panel is nudged inward to
@@ -2017,6 +2023,9 @@
         }
         if (typeof data.message === "string") NS.runMessage = data.message;
         NS.errorMessage = NS.runState === "error" ? NS.runMessage : "";
+        if (NS.runState === "idle" || NS.runState === "done" || NS.runState === "error") {
+          releaseRunLock();
+        }
         render();
         persistQuestCache();
         if (NS.regionalRunQueued && !NS.isBusy()) {
@@ -2028,6 +2037,7 @@
         NS.runState = "error";
         NS.runMessage = message || "Something went wrong.";
         NS.errorMessage = NS.runMessage;
+        releaseRunLock();
         render();
       }
     
@@ -2124,27 +2134,117 @@
         }
       }
     
+      const RUN_LOCK_NAME = "tcq-quest-run";
+    
+      function releaseRunLock() {
+        if (!NS.runLockHeld) return;
+        NS.runLockHeld = false;
+        const release = NS.releaseRunLock;
+        NS.releaseRunLock = null;
+        if (typeof release === "function") {
+          try {
+            release();
+          } catch (error) {
+            /* ignore */
+          }
+        }
+      }
+    
+      function acquireRunLock(callback) {
+        if (NS.runLockHeld) {
+          callback(true);
+          return;
+        }
+        if (!navigator.locks || typeof navigator.locks.request !== "function") {
+          callback(true);
+          return;
+        }
+        if (NS.runLockPending) return;
+        NS.runLockPending = true;
+        try {
+          navigator.locks
+            .request(RUN_LOCK_NAME, { ifAvailable: true }, (lock) => {
+              NS.runLockPending = false;
+              if (!lock) {
+                callback(false);
+                return undefined;
+              }
+              NS.runLockHeld = true;
+              let resolveHold;
+              const hold = new Promise((resolve) => {
+                resolveHold = resolve;
+              });
+              NS.releaseRunLock = resolveHold;
+              callback(true);
+              return hold;
+            })
+            .catch(() => {
+              NS.runLockPending = false;
+              callback(true);
+            });
+        } catch (error) {
+          NS.runLockPending = false;
+          callback(true);
+        }
+      }
+    
+      function scheduleLockRetry() {
+        if (NS.lockRetryTimer != null) return;
+        NS.lockRetryTimer = setTimeout(() => {
+          NS.lockRetryTimer = null;
+          if (!NS.AUTO_RUN_ENABLED || !NS.isQuestPage() || NS.isBusy()) return;
+          NS.scheduleAutoRun(true);
+        }, 10000);
+      }
+    
       function scheduleAutoRun(force) {
         if (!NS.AUTO_RUN_ENABLED || !NS.isQuestPage()) return;
-        // Only the focused tab auto-starts, so multiple Quest Home tabs don't
-        // race each other on the same account.
-        if (document.visibilityState !== "visible") return;
+        // Auto-run also works in background tabs. A Web Lock keeps multiple
+        // Quest Home tabs from racing each other on the same account.
         const path = location.pathname || "";
         if (!force && NS.autoRunPath === path) return;
-        if (NS.runState === "scanning" || NS.runState === "running" || NS.runState === "stopping") return;
+        if (NS.isBusy() || NS.runLockPending) return;
     
         clearTimeout(NS.autoRunTimer);
         NS.autoRunTimer = setTimeout(() => {
           NS.autoRunTimer = null;
           if (!NS.isQuestPage()) return;
           if (!NS.widget || !document.contains(NS.widget)) return;
-          if (NS.runState === "scanning" || NS.runState === "running" || NS.runState === "stopping") return;
-          NS.autoRunPath = path;
-          startRun(false);
+          if (NS.isBusy() || NS.runLockPending) return;
+          acquireRunLock((acquired) => {
+            if (!acquired) {
+              scheduleLockRetry();
+              return;
+            }
+            if (!NS.isQuestPage() || NS.isBusy()) {
+              releaseRunLock();
+              return;
+            }
+            clearTimeout(NS.lockRetryTimer);
+            NS.lockRetryTimer = null;
+            NS.autoRunPath = path;
+            beginRun(false);
+          });
         }, 80);
       }
     
       function startRun(fromRefresh) {
+        if (NS.reloadInProgress) return;
+        if (NS.isBusy()) {
+          requestState();
+          if (fromRefresh) spinRefresh();
+          return;
+        }
+        acquireRunLock((acquired) => {
+          if (!acquired) {
+            setError("Another Discord tab is already running quests.");
+            return;
+          }
+          beginRun(fromRefresh);
+        });
+      }
+    
+      function beginRun(fromRefresh) {
         if (NS.reloadInProgress) return;
         if (NS.runState === "scanning" || NS.runState === "running") {
           requestState();
@@ -2222,6 +2322,7 @@
           NS.runState = "idle";
           NS.runMessage = "Stopped";
           NS.errorMessage = "";
+          releaseRunLock();
           render();
         }, 4500);
       }
@@ -2767,6 +2868,55 @@
     
       window.addEventListener("resize", NS.paintPosition);
     
+      function startKeepAlive() {
+        if (NS.keepAliveStarted) return;
+        NS.keepAliveStarted = true;
+        const connect = () => {
+          let port = null;
+          try {
+            if (!chrome || !chrome.runtime || !chrome.runtime.id) return;
+            if (typeof chrome.runtime.connect !== "function") return;
+            port = chrome.runtime.connect({ name: "tcq-keepalive" });
+          } catch (error) {
+            try {
+              if (!chrome || !chrome.runtime || !chrome.runtime.id) return;
+            } catch (inner) {
+              return;
+            }
+            setTimeout(connect, 5000);
+            return;
+          }
+          NS.keepAlivePort = port;
+          port.onMessage.addListener((message) => {
+            if (message && message.type === "pong") NS.keepAliveAt = Date.now();
+          });
+          port.onDisconnect.addListener(() => {
+            if (NS.keepAlivePort === port) NS.keepAlivePort = null;
+            try {
+              void chrome.runtime.lastError;
+            } catch (error) {
+              /* ignore */
+            }
+            setTimeout(connect, 5000);
+          });
+          try {
+            port.postMessage({ type: "ping", at: Date.now() });
+          } catch (error) {
+            /* ignore */
+          }
+        };
+        connect();
+        setInterval(() => {
+          try {
+            if (NS.keepAlivePort) {
+              NS.keepAlivePort.postMessage({ type: "ping", at: Date.now() });
+            }
+          } catch (error) {
+            /* ignore */
+          }
+        }, 15000);
+      }
+    
       function watchNavigation() {
         document.addEventListener("visibilitychange", () => {
           if (document.visibilityState === "visible") scheduleAutoRun(false);
@@ -2787,6 +2937,7 @@
       }
     
       function init() {
+        startKeepAlive();
         NS.ensureWidget();
         watchNavigation();
       }
@@ -2823,6 +2974,7 @@
       NS.regionalEnginePayload = regionalEnginePayload;
       NS.handleBridgeRequest = handleBridgeRequest;
       NS.watchNavigation = watchNavigation;
+      NS.startKeepAlive = startKeepAlive;
       NS.init = init;
     
       if (document.readyState === "loading") {
@@ -2980,7 +3132,7 @@
 
   if (window.__TCQ_ENGINE_INJECTED__) {
     window.__TCQ_ENGINE_INJECTED__ = false;
-    window.__QUEST_VERSION = "1.9.1";
+    window.__QUEST_VERSION = "1.9.2";
     (function () {
       "use strict";
       const NS = {};
