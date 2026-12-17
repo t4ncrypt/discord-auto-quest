@@ -196,23 +196,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       return false;
     }
 
-    const manifest = chrome.runtime.getManifest();
+    // Never pass a `func` closure that references outer variables: Chrome
+    // serializes the function source, and the obfuscator rewrites those outer
+    // references into undefined identifiers. Inject real files instead.
     chrome.scripting
       .executeScript({
         target: { tabId: sender.tab.id },
-        func: (version) => {
-          window.__QUEST_VERSION = version;
-        },
-        args: [manifest.version],
+        files: ['version.js', 'quest-code.js'],
         world: 'MAIN',
       })
-      .then(() =>
-        chrome.scripting.executeScript({
-          target: { tabId: sender.tab.id },
-          files: ['quest-code.js'],
-          world: 'MAIN',
-        }),
-      )
       .then(() => {
         sendResponse({ success: true });
       })

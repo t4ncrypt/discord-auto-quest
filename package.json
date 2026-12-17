@@ -1,6 +1,6 @@
 {
   "name": "tancrypt-auto-quest-build",
-  "version": "1.8.4",
+  "version": "1.8.5",
   "private": true,
   "description": "Build tooling for the TanCrypt Auto Quest extension",
   "scripts": {

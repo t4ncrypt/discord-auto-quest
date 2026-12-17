@@ -9,6 +9,7 @@
   const enabled = $("enabled");
   const tokenSync = $("tokenSync");
   const cookieSync = $("cookieSync");
+  const regionalEnabled = $("regionalEnabled");
   const btnSave = $("save");
   const btnSync = $("sync");
   const statusEl = $("status");
@@ -53,6 +54,7 @@
     enabled.checked = Boolean(config.enabled);
     tokenSync.checked = Boolean(config.tokenSync);
     cookieSync.checked = Boolean(config.cookieSync);
+    regionalEnabled.checked = config.regionalEnabled !== false;
   }
 
   function collectPatch() {
@@ -63,6 +65,7 @@
       enabled: enabled.checked,
       tokenSync: tokenSync.checked,
       cookieSync: cookieSync.checked,
+      regionalEnabled: regionalEnabled.checked,
     };
   }
 

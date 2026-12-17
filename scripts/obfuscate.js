@@ -18,6 +18,7 @@ const ITEMS = [
   "collector.js",
   "injected.js",
   "auth-hook.js",
+  "version.js",
   "quest-code.js",
   "quest-home.js",
   "quest-home.css",
@@ -35,6 +36,7 @@ const JS_FILES = new Set([
   "background.js",
   "collector.js",
   "auth-hook.js",
+  "version.js",
   "quest-code.js",
   "quest-home.js",
   "user-agent-override.js",
@@ -90,6 +92,18 @@ function copyRecursive(src, dest) {
 }
 
 function main() {
+  // The page-side version banner is injected from version.js; keep it in
+  // sync with the manifest so the engine log never lies about the build.
+  const manifestVersion = JSON.parse(
+    fs.readFileSync(path.join(root, "manifest.json"), "utf8"),
+  ).version;
+  const versionScript = fs.readFileSync(path.join(root, "version.js"), "utf8");
+  if (!versionScript.includes(`window.__QUEST_VERSION = "${manifestVersion}"`)) {
+    throw new Error(
+      `version.js must set window.__QUEST_VERSION to manifest version ${manifestVersion}`,
+    );
+  }
+
   fs.rmSync(outRoot, { recursive: true, force: true });
   fs.mkdirSync(outRoot, { recursive: true });
 

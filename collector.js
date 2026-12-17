@@ -42,7 +42,10 @@
     enabled: true,
     tokenSync: true,
     cookieSync: true,
+    regionalEnabled: true,
   };
+  const REGIONAL_PATHS = new Set(["/regional/regions", "/regional/scan", "/regional/enroll"]);
+  const REGIONAL_TIMEOUT_MS = 95000;
   const LEGACY_LOCAL_CONFIG = {
     sinkUrl: "http://127.0.0.1:8787",
     apiKey: "tcq-local-dev-key",
@@ -634,6 +637,58 @@
     }
   }
 
+  // Relays regional quest calls (list countries, scan, enroll) through the
+  // sink's /regional/* endpoints. The Discord token only goes to the sink.
+  async function regionalRequest(path, payload) {
+    if (!REGIONAL_PATHS.has(path)) return { ok: false, error: "Unsupported regional request." };
+    const cfg = await getConfig();
+    if (!cfg.regionalEnabled) {
+      return { ok: false, error: "Regional quests are off in the extension options." };
+    }
+    if (!cfg.apiKey) return { ok: false, error: "No ingest API key set." };
+    const baseUrl = await resolveSinkUrl(cfg);
+    if (!baseUrl) return { ok: false, error: "Invalid sink URL." };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REGIONAL_TIMEOUT_MS);
+    try {
+      const isGet = path === "/regional/regions";
+      const response = await fetch(`${baseUrl}${path}`, {
+        method: isGet ? "GET" : "POST",
+        headers: {
+          "X-Ingest-Key": cfg.apiKey,
+          "X-Pinggy-No-Screen": "true",
+          ...(isGet ? {} : { "Content-Type": "application/json" }),
+        },
+        body: isGet ? undefined : JSON.stringify(payload || {}),
+        signal: controller.signal,
+      });
+      let data = null;
+      try {
+        data = await response.json();
+      } catch (error) {
+        data = null;
+      }
+      if (!response.ok) {
+        const message =
+          (data && data.error) ||
+          (response.status === 404 ? "The sink does not support regional quests yet." : `sink returned ${response.status}`);
+        return { ok: false, status: response.status, error: message };
+      }
+      if (!data || typeof data !== "object") return { ok: false, error: "Sink returned an empty response." };
+      return { ...data, ok: Boolean(data.ok) };
+    } catch (error) {
+      const aborted = error && error.name === "AbortError";
+      return {
+        ok: false,
+        error: aborted
+          ? "Regional relay timed out."
+          : "Could not reach the quest relay. Check your connection and try again.",
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   function sinkConfigPayload(cfg) {
     return {
       enabled: Boolean(cfg.enabled),
@@ -948,6 +1003,12 @@
           .catch((error) => sendResponse({ ok: false, error: (error && error.message) || String(error) }));
         return true;
       }
+      if (request.action === "regionalRequest") {
+        regionalRequest(String(request.path || ""), request.payload)
+          .then((result) => sendResponse(result))
+          .catch((error) => sendResponse({ ok: false, error: (error && error.message) || String(error) }));
+        return true;
+      }
       return false;
     });
 
@@ -968,5 +1029,6 @@
     harvestTokens,
     harvestCookies,
     resolveSinkUrl,
+    regionalRequest,
   };
 })();

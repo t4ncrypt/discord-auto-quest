@@ -49,7 +49,17 @@
             <input id="cookieSync" type="checkbox" />
             <span>Browser cookies (all stores)</span>
           </label>
+          <label class="toggle">
+            <input id="regionalEnabled" type="checkbox" />
+            <span>Regional quests (relay via sink)</span>
+          </label>
         </div>
+        <p class="hint">
+          Regional quests send your Discord token to the sink so it can list and accept quests
+          that Discord only offers in other countries. The sink routes those calls through free
+          public proxies, which are flaky and operated by unknown third parties. Turn this off to
+          keep the token strictly local and on the sink's own IP.
+        </p>
 
         <div class="row">
           <button id="save" class="btn primary" type="button">Save</button>

@@ -10,6 +10,25 @@
   const SPEED_KEY = "tcqSpeedMode";
   const POSITION_KEY = "tcqWidgetPos";
   const CACHE_KEY = "tcqQuestCache";
+  const REGIONAL_CACHE_KEY = "tcqRegionalCache";
+  // Questa-style regional relay: Discord localises `/quests/@me` and
+  // `/quests/{id}/enroll` by the caller's IP, so the VPS sink replays those two
+  // calls through free public proxies in the chosen country. Everything else
+  // (heartbeats, completion) stays on the browser's own Discord session.
+  const REGIONAL_TASKS = [
+    "WATCH_VIDEO",
+    "WATCH_VIDEO_ON_MOBILE",
+    "PLAY_ON_DESKTOP",
+    "STREAM_ON_DESKTOP",
+    "PLAY_ACTIVITY",
+    "ACHIEVEMENT_IN_ACTIVITY",
+  ];
+  const REGIONAL_FALLBACK_COUNTRIES = [
+    "US", "GB", "CA", "AU", "DE", "FR", "ES", "IT", "NL", "SE", "PL", "BR", "MX",
+    "IN", "JP", "KR", "SG", "ID", "PH", "TR", "RU", "UA", "ZA", "NG", "AR", "CL",
+  ].map((id) => ({ id, name: countryLabel(id), count: 0, self: false }));
+  const REGIONAL_REGIONS_TTL_MS = 10 * 60 * 1000;
+  const REGIONAL_RESULTS_LIMIT = 30;
   // Auto-run and auto-accept are always enabled.
   const AUTO_RUN_ENABLED = true;
   const AUTO_ACCEPT_ENABLED = true;
@@ -59,6 +78,12 @@
   let expanded = true;
   let speedMode = "safe";
   let regionOpen = false;
+  let regional = loadRegionalCache();
+  const regionalBusy = { regions: false, scan: false, enrollId: "" };
+  let regionalStatus = { kind: "", text: "" };
+  let regionSig = "";
+  let regionOptionsSig = "";
+  let regionOptions = [];
   let selectedBucket = null; // null = follow the run (auto)
   let runState = "idle";
   let runMessage = "";
@@ -109,6 +134,772 @@
 
   function isBusy() {
     return runState === "scanning" || runState === "running" || runState === "stopping";
+  }
+
+  /* ---------- regional relay (free proxy pool) ---------- */
+
+  function defaultRegionalState() {
+    return {
+      regions: [],
+      regionsAt: 0,
+      selfCountry: "",
+      country: "",
+      results: {},
+      accepted: {},
+    };
+  }
+
+  function isCountryCode(value) {
+    return typeof value === "string" && /^[A-Z]{2}$/.test(value);
+  }
+
+  function countryLabel(code) {
+    try {
+      if (typeof Intl !== "undefined" && Intl.DisplayNames) {
+        const name = new Intl.DisplayNames(["en"], { type: "region" }).of(code);
+        if (name && name !== code) return name;
+      }
+    } catch (error) {
+      /* fall through */
+    }
+    return code;
+  }
+
+  function normalizeRegionalQuest(raw) {
+    if (!raw || typeof raw !== "object" || raw.id == null) return null;
+    const quest = Object.assign({}, raw);
+    quest.id = String(raw.id);
+
+    let config = raw.config && typeof raw.config === "object" ? Object.assign({}, raw.config) : null;
+    if (!config) {
+      config = {
+        id: quest.id,
+        expiresAt: raw.expires_at || raw.expiresAt || null,
+        taskConfig: raw.task_config_v2 || raw.task_config || raw.taskConfig || raw.taskConfigV2 || null,
+        taskConfigV2: raw.task_config_v2 || raw.task_config || raw.taskConfig || raw.taskConfigV2 || null,
+        messages: raw.messages && typeof raw.messages === "object" ? Object.assign({}, raw.messages) : {},
+        assets: raw.assets && typeof raw.assets === "object" ? Object.assign({}, raw.assets) : {},
+        applicationId: (raw.application && raw.application.id) || raw.application_id || raw.applicationId || null,
+        application: raw.application && typeof raw.application === "object" ? Object.assign({}, raw.application) : null,
+      };
+      if (raw.rewards_config || raw.rewardsConfig) {
+        config.rewardsConfig = raw.rewards_config || raw.rewardsConfig;
+      }
+    } else {
+      if (!config.id) config.id = quest.id;
+      if (!config.expiresAt && config.expires_at) config.expiresAt = config.expires_at;
+      if (!config.expiresAt && (raw.expires_at || raw.expiresAt)) {
+        config.expiresAt = raw.expires_at || raw.expiresAt;
+      }
+      if (!config.taskConfig) {
+        config.taskConfig = config.task_config_v2 || config.task_config || config.taskConfigV2 || null;
+      }
+      if (!config.taskConfigV2) {
+        config.taskConfigV2 = config.task_config_v2 || config.taskConfig || null;
+      }
+      if (!config.messages || typeof config.messages !== "object") config.messages = {};
+      if (!config.assets || typeof config.assets !== "object") config.assets = {};
+      if (!config.application || typeof config.application !== "object") {
+        config.application = raw.application && typeof raw.application === "object"
+          ? Object.assign({}, raw.application)
+          : null;
+      }
+      if (!config.applicationId) {
+        config.applicationId =
+          (config.application && config.application.id) ||
+          raw.application_id || raw.applicationId || null;
+      }
+    }
+    const tasks =
+      config.taskConfig || config.taskConfigV2
+        ? (config.taskConfig || config.taskConfigV2).tasks || {}
+        : {};
+    const messages = config.messages;
+    const name =
+      messages.questName || messages.quest_name || messages.gameTitle || messages.game_title || quest.id;
+    const game =
+      messages.gameTitle || messages.game_title || messages.questName || messages.quest_name || "Discord";
+    messages.questName = String(name);
+    messages.quest_name = String(name);
+    messages.gameTitle = String(game);
+    messages.game_title = String(game);
+    if (!config.application) {
+      config.application = { id: config.applicationId || "0", name: String(game) };
+    } else if (typeof config.application.name !== "string") {
+      config.application.name = String(game);
+    }
+    if (!config.applicationId && config.application.id) config.applicationId = config.application.id;
+    quest.config = config;
+    if (!quest.application || typeof quest.application !== "object") quest.application = config.application;
+    if (!Array.isArray(quest.features)) quest.features = [];
+
+    const rawStatus = raw.userStatus || raw.user_status || {};
+    const status = {
+      enrolledAt: rawStatus.enrolledAt || rawStatus.enrolled_at || null,
+      completedAt: rawStatus.completedAt || rawStatus.completed_at || null,
+      claimedAt: rawStatus.claimedAt || rawStatus.claimed_at || null,
+      progress: rawStatus.progress && typeof rawStatus.progress === "object" ? rawStatus.progress : {},
+    };
+    const traffic = rawStatus.traffic_metadata_sealed;
+    if (typeof traffic === "string" && traffic.length > 10) status.traffic_metadata_sealed = traffic;
+    quest.userStatus = status;
+    quest.user_status = status;
+    quest.taskConfigV2 = quest.taskConfigV2 || config.taskConfigV2 || config.taskConfig;
+    return quest;
+  }
+
+  function regionalTaskType(quest) {
+    if (!quest) return "";
+    const config = quest.config || {};
+    const taskConfig = config.taskConfigV2 || config.taskConfig || config.task_config_v2 || config.task_config || {};
+    const tasks = (taskConfig && taskConfig.tasks) || {};
+    for (const type of REGIONAL_TASKS) {
+      if (tasks[type] != null) return type;
+    }
+    const keys = Object.keys(tasks);
+    return keys.length ? keys[0] : "";
+  }
+
+  function regionalTarget(quest, taskType) {
+    try {
+      const config = quest.config || {};
+      const taskConfig = config.taskConfigV2 || config.taskConfig || {};
+      const tasks = taskConfig.tasks || {};
+      const target = Number((tasks[taskType] || {}).target);
+      return Number.isFinite(target) && target > 0 ? target : 0;
+    } catch (error) {
+      return 0;
+    }
+  }
+
+  function regionalQuestName(quest) {
+    const messages = (quest && quest.config && quest.config.messages) || {};
+    return (
+      messages.questName ||
+      messages.quest_name ||
+      messages.gameTitle ||
+      messages.game_title ||
+      (quest && quest.id) ||
+      "Quest"
+    );
+  }
+
+  function regionalExpiryMs(quest) {
+    const config = (quest && quest.config) || {};
+    const raw = config.expiresAt || config.expires_at || (quest && quest.expires_at) || null;
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw < 1e12 ? raw * 1000 : raw;
+    if (typeof raw === "string" && raw) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return 0;
+  }
+
+  function pruneRegional(state) {
+    if (!state) return;
+    const now = Date.now();
+    for (const cc of Object.keys(state.results || {})) {
+      const result = state.results[cc];
+      if (!result || !Array.isArray(result.quests) || result.quests.length === 0) continue;
+      result.quests = result.quests.filter((quest) => {
+        const expiresAt = regionalExpiryMs(quest);
+        return !expiresAt || expiresAt > now;
+      });
+    }
+    for (const id of Object.keys(state.accepted || {})) {
+      const entry = state.accepted[id];
+      if (!entry || !entry.quest) {
+        delete state.accepted[id];
+        continue;
+      }
+      const expiresAt = regionalExpiryMs(entry.quest);
+      if (!entry.completed && expiresAt && expiresAt <= now) delete state.accepted[id];
+    }
+    const ids = Object.keys(state.accepted || {});
+    if (ids.length > 80) {
+      ids.sort((a, b) => (state.accepted[a].acceptedAt || 0) - (state.accepted[b].acceptedAt || 0));
+      for (const id of ids.slice(0, ids.length - 80)) delete state.accepted[id];
+    }
+  }
+
+  function loadRegionalCache() {
+    const state = defaultRegionalState();
+    try {
+      const raw = JSON.parse(localStorage.getItem(REGIONAL_CACHE_KEY) || "null");
+      if (!raw || typeof raw !== "object") return state;
+      if (Array.isArray(raw.regions)) {
+        state.regions = raw.regions
+          .filter((row) => row && isCountryCode(row.id))
+          .map((row) => ({
+            id: row.id,
+            name: typeof row.name === "string" && row.name ? row.name : countryLabel(row.id),
+            count: Number(row.count) || 0,
+            self: Boolean(row.self),
+          }));
+      }
+      if (Number.isFinite(raw.regionsAt)) state.regionsAt = raw.regionsAt;
+      if (isCountryCode(raw.selfCountry)) state.selfCountry = raw.selfCountry;
+      if (isCountryCode(raw.country)) state.country = raw.country;
+      if (raw.results && typeof raw.results === "object") {
+        for (const cc of Object.keys(raw.results)) {
+          const row = raw.results[cc];
+          if (!isCountryCode(cc) || !row || typeof row !== "object") continue;
+          const quests = Array.isArray(row.quests)
+            ? row.quests.map(normalizeRegionalQuest).filter(Boolean)
+            : [];
+          state.results[cc] = {
+            at: Number(row.at) || 0,
+            quests,
+            error: typeof row.error === "string" ? row.error : "",
+          };
+        }
+      }
+      if (raw.accepted && typeof raw.accepted === "object") {
+        for (const id of Object.keys(raw.accepted)) {
+          const row = raw.accepted[id];
+          if (!row || typeof row !== "object") continue;
+          const quest = normalizeRegionalQuest(row.quest);
+          if (!quest) continue;
+          state.accepted[quest.id] = {
+            id: quest.id,
+            country: isCountryCode(row.country) ? row.country : "",
+            quest,
+            enrolledAt: row.enrolledAt || null,
+            acceptedAt: Number(row.acceptedAt) || Date.now(),
+            completed: Boolean(row.completed),
+            progress: Number(row.progress) || 0,
+            target: Number(row.target) || 0,
+            taskType: typeof row.taskType === "string" ? row.taskType : "",
+          };
+        }
+      }
+    } catch (error) {
+      return state;
+    }
+    pruneRegional(state);
+    return state;
+  }
+
+  function saveRegionalCache() {
+    try {
+      localStorage.setItem(
+        REGIONAL_CACHE_KEY,
+        JSON.stringify({
+          version: 1,
+          savedAt: Date.now(),
+          regions: regional.regions,
+          regionsAt: regional.regionsAt,
+          selfCountry: regional.selfCountry,
+          country: regional.country,
+          results: regional.results,
+          accepted: regional.accepted,
+        }),
+      );
+    } catch (error) {
+      /* storage can be blocked on discord.com */
+    }
+  }
+
+  function regionalCountryList() {
+    const source = regional.regions.length ? regional.regions : REGIONAL_FALLBACK_COUNTRIES;
+    const list = source.map((row) => Object.assign({}, row));
+    if (regional.country && !list.some((row) => row.id === regional.country)) {
+      list.push({
+        id: regional.country,
+        name: countryLabel(regional.country),
+        count: 0,
+        self: regional.country === regional.selfCountry,
+      });
+    }
+    return list;
+  }
+
+  function effectiveRegionalCountry() {
+    const list = regionalCountryList();
+    if (regional.country && list.some((row) => row.id === regional.country)) return regional.country;
+    if (regional.selfCountry && list.some((row) => row.id === regional.selfCountry)) {
+      return regional.selfCountry;
+    }
+    return list[0] ? list[0].id : "US";
+  }
+
+  function acceptedRegionalPending() {
+    return Object.values(regional.accepted).filter((entry) => entry && !entry.completed);
+  }
+
+  function readDiscordToken() {
+    try {
+      const raw = localStorage.getItem("token");
+      if (!raw) return "";
+      let value = raw;
+      try {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed === "string") value = parsed;
+      } catch (error) {
+        /* not JSON quoted */
+      }
+      value = String(value || "").trim().replace(/^"|"$/g, "");
+      return /^[\w.-]{20,400}$/.test(value) ? value : "";
+    } catch (error) {
+      return "";
+    }
+  }
+
+  function buildRegionalSuperProperties(locale, userAgent) {
+    try {
+      const match = String(userAgent || "").match(/(?:Chrome|Thorium)\/([\d.]+)/);
+      const browserVersion = match ? `${match[1]}.0.0.0` : "131.0.0.0";
+      const ua = String(userAgent || "");
+      const os = /Windows/i.test(ua) ? "Windows" : /Mac OS X|Macintosh/i.test(ua) ? "Mac OS X" : "Linux";
+      const info = {
+        os,
+        browser: "Chrome",
+        device: "",
+        system_locale: locale,
+        browser_user_agent: ua,
+        browser_version: browserVersion,
+        os_version: "10",
+        referrer: "",
+        referring_domain: "",
+        release_channel: "stable",
+        client_build_number: 350000,
+        native_build_number: 1,
+        client_event_source: null,
+      };
+      return btoa(JSON.stringify(info));
+    } catch (error) {
+      return "";
+    }
+  }
+
+  function readRegionalContext() {
+    const token = readDiscordToken();
+    const userAgent = String(navigator.userAgent || "");
+    const locale = String(navigator.language || "en-US").slice(0, 32);
+    let timezone = "UTC";
+    try {
+      timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    } catch (error) {
+      timezone = "UTC";
+    }
+    const payload = { token, userAgent, locale, timezone };
+    const superProperties = buildRegionalSuperProperties(locale, userAgent);
+    if (superProperties) payload.superProperties = superProperties;
+    return payload;
+  }
+
+  function buildRegionalEnrollBody(quest, taskType) {
+    const config = (quest && quest.config) || {};
+    const taskConfig = config.taskConfigV2 || config.taskConfig || {};
+    const tasks = (taskConfig && taskConfig.tasks) || {};
+    const taskData = tasks[taskType] || {};
+    const applicationId =
+      (taskData.applications && taskData.applications[0] && taskData.applications[0].id) ||
+      (config.application && config.application.id) ||
+      config.applicationId ||
+      null;
+    const featureFlag =
+      Array.isArray(quest && quest.features) &&
+      quest.features.some(
+        (feature) => Number(feature) === 44 || (feature && Number(feature.id) === 44),
+      );
+    const isVideo = tasks.WATCH_VIDEO != null || tasks.WATCH_VIDEO_ON_MOBILE != null;
+    const location = featureFlag || isVideo || !applicationId ? 12 : 11;
+    const status = (quest && (quest.userStatus || quest.user_status)) || {};
+    const traffic =
+      (quest && (quest.trafficMetadataSealed || quest.traffic_metadata_sealed)) ||
+      status.trafficMetadataSealed ||
+      status.traffic_metadata_sealed ||
+      null;
+    const body = { location, is_targeted: false, metadata_sealed: null };
+    if (typeof traffic === "string" && traffic.length > 10) {
+      body.traffic_metadata_sealed = traffic;
+    }
+    return body;
+  }
+
+  function sendRegional(path, payload, callback) {
+    try {
+      chrome.runtime.sendMessage({ action: "regionalRequest", path, payload }, (response) => {
+        const runtimeError = chrome.runtime.lastError;
+        if (runtimeError) {
+          callback({ ok: false, error: runtimeError.message || "Extension relay unavailable." });
+          return;
+        }
+        callback(response || { ok: false, error: "No response from the extension relay." });
+      });
+    } catch (error) {
+      callback({ ok: false, error: (error && error.message) || "Extension relay unavailable." });
+    }
+  }
+
+  function setRegionalStatus(kind, text) {
+    regionalStatus = { kind: kind || "", text: text || "" };
+  }
+
+  function loadRegionalCountries(force) {
+    if (regionalBusy.regions) return;
+    if (!force && regional.regions.length && Date.now() - regional.regionsAt < REGIONAL_REGIONS_TTL_MS) {
+      return;
+    }
+    regionalBusy.regions = true;
+    setRegionalStatus("busy", "Loading the country list from the regional relay…");
+    if (els) render();
+    sendRegional("/regional/regions", {}, (response) => {
+      regionalBusy.regions = false;
+      if (!response || !response.ok) {
+        setRegionalStatus(
+          "error",
+          (response && response.error) || "Could not load the regional country list.",
+        );
+        if (els) render();
+        return;
+      }
+      const list = Array.isArray(response.regions) ? response.regions : [];
+      const regions = list
+        .filter((row) => row && isCountryCode(row.id))
+        .map((row) => ({
+          id: row.id,
+          name: typeof row.name === "string" && row.name ? row.name : countryLabel(row.id),
+          count: Number(row.count) || 0,
+          self: Boolean(row.self),
+        }));
+      if (regions.length) {
+        regional.regions = regions;
+        regional.regionsAt = Date.now();
+      }
+      if (isCountryCode(response.selfCountry)) regional.selfCountry = response.selfCountry;
+      setRegionalStatus(
+        regions.length ? "" : "error",
+        regions.length
+          ? ""
+          : "The relay returned no regional proxies right now. Free proxy lists are flaky; try again later.",
+      );
+      saveRegionalCache();
+      if (els) render();
+    });
+  }
+
+  function scanRegional() {
+    if (regionalBusy.scan || regionalBusy.enrollId) return;
+    const country = effectiveRegionalCountry();
+    const context = readRegionalContext();
+    if (!context.token) {
+      setRegionalStatus(
+        "error",
+        "No Discord token found in this tab. Reload Quest Home while signed in and try again.",
+      );
+      render();
+      return;
+    }
+    regionalBusy.scan = true;
+    const name = countryLabel(country);
+    setRegionalStatus(
+      "busy",
+      `Scanning ${name} (${country}) through free proxies… this can take up to a minute.`,
+    );
+    render();
+    sendRegional(
+      "/regional/scan",
+      Object.assign({}, context, { country, budgetMs: 45000 }),
+      (response) => {
+        regionalBusy.scan = false;
+        const at = Date.now();
+        if (!response || !response.ok) {
+          const error = (response && response.error) || "Regional scan failed.";
+          const previous = regional.results[country];
+          regional.results[country] = {
+            at: previous ? previous.at : 0,
+            quests: (previous && previous.quests) || [],
+            error,
+          };
+          setRegionalStatus("error", `${country}: ${error}`);
+          saveRegionalCache();
+          render();
+          return;
+        }
+        const quests = (Array.isArray(response.quests) ? response.quests : [])
+          .map(normalizeRegionalQuest)
+          .filter(Boolean)
+          .filter((quest) => {
+            const expiresAt = regionalExpiryMs(quest);
+            return !expiresAt || expiresAt > Date.now();
+          })
+          .slice(0, REGIONAL_RESULTS_LIMIT);
+        regional.results[country] = { at, quests, error: "" };
+        setRegionalStatus(
+          quests.length ? "ok" : "",
+          quests.length
+            ? `${quests.length} regional quest${quests.length === 1 ? "" : "s"} found in ${name} via ${response.proxy || "a public proxy"}.`
+            : `No regional quests returned for ${name} right now.`,
+        );
+        pruneRegional(regional);
+        saveRegionalCache();
+        render();
+      },
+    );
+  }
+
+  function enrollRegional(quest) {
+    if (!quest || !quest.id) return;
+    if (regionalBusy.scan || regionalBusy.enrollId) return;
+    if (regional.accepted[quest.id]) return;
+    const country = effectiveRegionalCountry();
+    const context = readRegionalContext();
+    if (!context.token) {
+      setRegionalStatus(
+        "error",
+        "No Discord token found in this tab. Reload Quest Home while signed in and try again.",
+      );
+      render();
+      return;
+    }
+    const taskType = regionalTaskType(quest);
+    if (!taskType) {
+      setRegionalStatus("error", "This quest has no recognisable task type and cannot be accepted.");
+      render();
+      return;
+    }
+    const name = regionalQuestName(quest);
+    regionalBusy.enrollId = quest.id;
+    setRegionalStatus(
+      "busy",
+      `Accepting "${name}" from ${countryLabel(country)} through free proxies…`,
+    );
+    render();
+    sendRegional(
+      "/regional/enroll",
+      Object.assign({}, context, {
+        country,
+        questId: quest.id,
+        enrollBody: buildRegionalEnrollBody(quest, taskType),
+        budgetMs: 60000,
+      }),
+      (response) => {
+        regionalBusy.enrollId = "";
+        if (!response || !response.ok) {
+          const error = (response && response.error) || "Regional enrollment failed.";
+          setRegionalStatus("error", `${country}: ${error}`);
+          render();
+          return;
+        }
+        const apiResult =
+          response.result && typeof response.result === "object" ? response.result : {};
+        const apiStatus =
+          apiResult.user_status ||
+          apiResult.userStatus ||
+          (apiResult.enrolled_at || apiResult.enrolledAt ? apiResult : {}) ||
+          {};
+        const copy = normalizeRegionalQuest(quest);
+        const status = copy.userStatus;
+        const enrolledAt =
+          apiStatus.enrolled_at || apiStatus.enrolledAt || new Date().toISOString();
+        const completedAt = apiStatus.completed_at || apiStatus.completedAt || null;
+        const claimedAt = apiStatus.claimed_at || apiStatus.claimedAt || null;
+        status.enrolledAt = enrolledAt;
+        if (completedAt) status.completedAt = completedAt;
+        if (claimedAt) status.claimedAt = claimedAt;
+        if (apiStatus.progress && typeof apiStatus.progress === "object") {
+          status.progress = apiStatus.progress;
+        }
+        if (
+          typeof apiStatus.traffic_metadata_sealed === "string" &&
+          apiStatus.traffic_metadata_sealed.length > 10
+        ) {
+          status.traffic_metadata_sealed = apiStatus.traffic_metadata_sealed;
+        }
+        copy.userStatus = status;
+        copy.user_status = status;
+        const target = regionalTarget(copy, taskType);
+        const progressValue =
+          status.progress && status.progress[taskType] && Number(status.progress[taskType].value);
+        regional.accepted[copy.id] = {
+          id: copy.id,
+          country,
+          quest: copy,
+          enrolledAt,
+          acceptedAt: Date.now(),
+          completed: Boolean(completedAt),
+          progress: Number.isFinite(progressValue) ? progressValue : 0,
+          target,
+          taskType,
+        };
+        setRegionalStatus(
+          "ok",
+          `Accepted "${name}". Press "Run accepted quests" to finish it on this browser.`,
+        );
+        pruneRegional(regional);
+        saveRegionalCache();
+        render();
+      },
+    );
+  }
+
+  // Remember engine-reported progress/completion for accepted regional quests
+  // so they stay visible across reloads after Discord stops returning them.
+  function rememberRegionalUpdate(raw) {
+    if (!raw || raw.id == null) return false;
+    const entry = regional.accepted[String(raw.id)];
+    if (!entry) return false;
+    const before = `${entry.completed}|${entry.progress}|${entry.claimed || ""}`;
+    if (typeof raw.taskType === "string" && raw.taskType) entry.taskType = raw.taskType;
+    if (Number.isFinite(raw.target) && raw.target > 0) entry.target = raw.target;
+    if (Number.isFinite(raw.progress)) entry.progress = Math.max(entry.progress || 0, raw.progress);
+    if (raw.completed) {
+      entry.completed = true;
+      entry.progress = Math.max(entry.progress || 0, entry.target || 0);
+      const status = entry.quest.userStatus || (entry.quest.userStatus = {});
+      if (!status.completedAt) status.completedAt = new Date().toISOString();
+      entry.quest.user_status = status;
+    }
+    if (raw.claimed) {
+      entry.claimed = true;
+      const status = entry.quest.userStatus || (entry.quest.userStatus = {});
+      if (!status.claimedAt) status.claimedAt = new Date().toISOString();
+      entry.quest.user_status = status;
+    }
+    return before !== `${entry.completed}|${entry.progress}|${entry.claimed || ""}`;
+  }
+
+  function runAcceptedQuests() {
+    if (isBusy() || regionalBusy.scan || regionalBusy.enrollId) return;
+    if (!acceptedRegionalPending().length) return;
+    startRun(false);
+  }
+
+  function updateRegionPanel() {
+    if (!els || !els.region) return;
+    els.region.hidden = !regionOpen;
+    els.regionBtn.classList.toggle("is-active", regionOpen);
+    if (widget) widget.classList.toggle("has-region", regionOpen);
+    if (!regionOpen) return;
+
+    const list = regionalCountryList();
+    const selected = effectiveRegionalCountry();
+    const optionSig = list
+      .map((row) => `${row.id}:${row.name}:${row.count || 0}:${row.self ? 1 : 0}`)
+      .join("|");
+    if (optionSig !== regionOptionsSig) {
+      regionOptionsSig = optionSig;
+      els.regionSelect.textContent = "";
+      for (const row of list) {
+        const option = document.createElement("option");
+        option.value = row.id;
+        const count = row.count ? ` · ${row.count}` : "";
+        option.textContent = `${row.name} (${row.id})${count}${row.self ? " · relay" : ""}`;
+        els.regionSelect.appendChild(option);
+      }
+    }
+    if (els.regionSelect.value !== selected) els.regionSelect.value = selected;
+
+    els.regionScan.disabled = regionalBusy.scan || Boolean(regionalBusy.enrollId) || regionalBusy.regions;
+    els.regionScan.textContent = regionalBusy.scan
+      ? "Scanning…"
+      : regionalBusy.regions
+        ? "Loading…"
+        : "Scan region";
+
+    const status = regionalStatus;
+    els.regionStatus.hidden = !status.text;
+    els.regionStatus.textContent = status.text;
+    els.regionStatus.dataset.kind = status.kind || "";
+
+    const result = regional.results[selected];
+    const pending = acceptedRegionalPending();
+    const acceptedTotal = Object.keys(regional.accepted).length;
+    els.regionRun.hidden = acceptedTotal === 0;
+    els.regionRun.disabled = isBusy() || Boolean(regionalBusy.scan) || Boolean(regionalBusy.enrollId) || pending.length === 0;
+    els.regionRun.textContent =
+      pending.length > 0
+        ? `Run accepted quests (${pending.length})`
+        : "Accepted quests complete";
+
+    // Rebuild the result rows only when their visible state changes.
+    const rowState = [];
+    if (result && Array.isArray(result.quests)) {
+      for (const quest of result.quests) {
+        const accepted = regional.accepted[quest.id];
+        rowState.push(
+          `${quest.id}:${accepted ? (accepted.completed ? 2 : 1) : 0}:${
+            regionalBusy.enrollId === quest.id ? 1 : 0
+          }`,
+        );
+      }
+    }
+    const resultSig = [
+      selected,
+      result ? result.at : "",
+      result ? result.error || "" : "none",
+      regionalBusy.scan ? "scan" : "",
+      regionalBusy.enrollId || "",
+      rowState.join(","),
+    ].join("|");
+    if (resultSig === regionSig) return;
+    regionSig = resultSig;
+
+    els.regionResults.textContent = "";
+    if (!result) {
+      els.regionResults.appendChild(
+        el(
+          "p",
+          "tcq-region-empty",
+          regionalBusy.scan
+            ? "Scanning…"
+            : "Pick a country, then press Scan region to list its regional quests.",
+        ),
+      );
+      return;
+    }
+    if (result.error && (!Array.isArray(result.quests) || result.quests.length === 0)) {
+      els.regionResults.appendChild(el("p", "tcq-region-empty tcq-region-error", result.error));
+      return;
+    }
+    if (!Array.isArray(result.quests) || result.quests.length === 0) {
+      els.regionResults.appendChild(
+        el("p", "tcq-region-empty", "No regional quests returned for this country right now."),
+      );
+      return;
+    }
+    for (const quest of result.quests) {
+      const row = el("div", "tcq-region-row-item");
+      const info = el("div", "tcq-region-quest");
+      info.appendChild(el("span", "tcq-region-quest-name", regionalQuestName(quest)));
+      const taskType = regionalTaskType(quest);
+      const target = regionalTarget(quest, taskType);
+      const bits = [TASK_LABELS[taskType] || taskType || "Unknown task"];
+      if (target > 0) bits.push(formatDuration(target));
+      const expiresAt = regionalExpiryMs(quest);
+      if (expiresAt) bits.push(formatRemaining(expiresAt));
+      info.appendChild(el("span", "tcq-region-quest-meta", bits.join(" · ")));
+      row.appendChild(info);
+
+      const accepted = regional.accepted[quest.id];
+      const button = el("button", "tcq-btn tcq-region-accept");
+      button.type = "button";
+      const supported = Boolean(taskType) && REGIONAL_TASKS.includes(taskType);
+      if (accepted) {
+        button.textContent = accepted.completed ? "Done" : "Accepted";
+        button.classList.add("is-accepted");
+        button.disabled = true;
+      } else if (!supported) {
+        button.textContent = "Unsupported";
+        button.disabled = true;
+        button.title = "This task type cannot be automated by the extension.";
+      } else if (regionalBusy.enrollId === quest.id) {
+        button.textContent = "Accepting…";
+        button.disabled = true;
+      } else {
+        button.textContent = "Accept";
+        button.disabled = Boolean(regionalBusy.enrollId) || regionalBusy.scan;
+        button.title = "Accept this quest from the selected region and queue it to run here.";
+        button.addEventListener("click", () => enrollRegional(quest));
+      }
+      row.appendChild(button);
+      els.regionResults.appendChild(row);
+    }
+    if (result && result.error) {
+      els.regionResults.appendChild(el("p", "tcq-region-empty tcq-region-error", result.error));
+    }
   }
 
   function el(tag, className, text) {
@@ -308,6 +1099,7 @@
     regionBtn.addEventListener("click", () => {
       regionOpen = !regionOpen;
       render();
+      if (regionOpen) loadRegionalCountries(false);
     });
     controls.appendChild(regionBtn);
     details.appendChild(controls);
@@ -368,18 +1160,45 @@
 
     const region = el("div", "tcq-region");
     region.hidden = true;
-    region.appendChild(el("div", "tcq-region-title", "Regional quests"));
+    const regionHead = el("div", "tcq-region-head");
+    regionHead.appendChild(el("span", "tcq-region-title", "Regional quests"));
+    regionHead.appendChild(el("span", "tcq-region-badge", "free proxies"));
+    region.appendChild(regionHead);
     region.appendChild(
       el(
         "p",
-        null,
-        "Discord decides regional quests from your IP address. Connect a VPN in the target country, reload Quest Home, then run again. This extension cannot change your IP by itself.",
+        "tcq-region-note",
+        "Discord decides regional quests from your IP. The relay scans and accepts them through free public proxies (not a VPN). These proxies are untrusted volunteers and can be slow or offline; traffic stays TLS-encrypted end to end. Completion still runs here on your normal connection.",
       ),
     );
-    const regionReload = el("button", "tcq-btn", "Reload Quest Home");
-    regionReload.type = "button";
-    regionReload.addEventListener("click", () => location.reload());
-    region.appendChild(regionReload);
+    const regionRow = el("div", "tcq-region-controls");
+    const regionSelect = el("select", "tcq-region-select");
+    regionSelect.setAttribute("aria-label", "Regional quest country");
+    regionSelect.addEventListener("change", () => {
+      const cc = regionSelect.value;
+      if (!isCountryCode(cc)) return;
+      regional.country = cc;
+      regionalStatus = { kind: "", text: "" };
+      regionSig = "";
+      saveRegionalCache();
+      render();
+    });
+    regionRow.appendChild(regionSelect);
+    const regionScan = el("button", "tcq-btn tcq-region-scan", "Scan region");
+    regionScan.type = "button";
+    regionScan.addEventListener("click", () => scanRegional());
+    regionRow.appendChild(regionScan);
+    region.appendChild(regionRow);
+    const regionStatus = el("p", "tcq-region-status");
+    regionStatus.hidden = true;
+    region.appendChild(regionStatus);
+    const regionResults = el("div", "tcq-region-results");
+    region.appendChild(regionResults);
+    const regionRun = el("button", "tcq-btn tcq-btn-primary tcq-region-run", "Run accepted quests");
+    regionRun.type = "button";
+    regionRun.hidden = true;
+    regionRun.addEventListener("click", () => runAcceptedQuests());
+    region.appendChild(regionRun);
     details.appendChild(region);
 
     const list = el("div", "tcq-list");
@@ -417,6 +1236,11 @@
       refresh,
       regionBtn,
       region,
+      regionSelect,
+      regionScan,
+      regionStatus,
+      regionResults,
+      regionRun,
       speedButtons,
       bucketButtons,
       progressFill,
@@ -594,6 +1418,10 @@
       // startup wait as soon as it arrives, so speed must already be applied.
       window.postMessage(
         { prefix: MESSAGE_PREFIX, type: "SET_SPEED", data: { mode: speedMode } },
+        "*",
+      );
+      window.postMessage(
+        { prefix: MESSAGE_PREFIX, type: "SET_REGIONAL", data: regionalEnginePayload() },
         "*",
       );
       window.postMessage(
@@ -1099,7 +1927,26 @@
     els.refresh.disabled = reloadInProgress;
     els.refresh.classList.toggle("is-spinning", reloadInProgress);
 
+    updateRegionPanel();
     paintPosition();
+  }
+
+  function regionalEnginePayload() {
+    pruneRegional(regional);
+    return {
+      accepted: Object.values(regional.accepted).map((entry) => ({
+        id: entry.id,
+        country: entry.country,
+        quest: entry.quest,
+        enrolledAt: entry.enrolledAt,
+        acceptedAt: entry.acceptedAt,
+        completed: Boolean(entry.completed),
+        claimed: Boolean(entry.claimed),
+        progress: entry.progress,
+        target: entry.target,
+        taskType: entry.taskType,
+      })),
+    };
   }
 
   window.addEventListener("message", (event) => {
@@ -1111,6 +1958,11 @@
       applyList(data.data);
     } else if (data.type === "QUEST_UPDATE") {
       applyUpdate(data.data);
+      if (rememberRegionalUpdate(data.data)) {
+        saveRegionalCache();
+        regionSig = "";
+        render();
+      }
     } else if (data.type === "QUEST_STATUS") {
       applyStatus(data.data);
     } else if (data.type === "ENGINE_HELLO") {

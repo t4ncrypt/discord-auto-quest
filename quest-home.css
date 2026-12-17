@@ -669,16 +669,23 @@
 .tcq-region {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: stretch;
   gap: 6px;
-  padding: 8px 9px;
-  border: 1px solid var(--tcq-border);
-  border-radius: 9px;
-  background: var(--tcq-panel);
+  padding: 9px 10px;
+  border: 1px solid rgba(88, 101, 242, 0.3);
+  border-radius: 10px;
+  background: rgba(88, 101, 242, 0.055);
   color: var(--tcq-muted);
   font-size: 10.5px;
   line-height: 1.45;
   user-select: text;
+}
+
+.tcq-region-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
 }
 
 .tcq-region-title {
@@ -689,14 +696,164 @@
   text-transform: uppercase;
 }
 
+.tcq-region-badge {
+  padding: 1px 6px;
+  border: 1px solid rgba(240, 178, 50, 0.32);
+  border-radius: 999px;
+  background: var(--tcq-yellow-faint);
+  color: var(--tcq-yellow);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
 .tcq-region p {
   margin: 0;
 }
 
+.tcq-region-note {
+  color: var(--tcq-muted);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.tcq-region-controls {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.tcq-region-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 27px;
+  padding: 0 7px;
+  border: 1px solid var(--tcq-border);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.32);
+  color: var(--tcq-text);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tcq-region-select:focus-visible {
+  outline: 2px solid var(--tcq-accent);
+  outline-offset: 1px;
+}
+
+.tcq-region-select option {
+  background: #15171d;
+  color: #e8eaee;
+}
+
 .tcq-region .tcq-btn {
-  height: 26px;
+  height: 27px;
   padding: 0 9px;
   font-size: 10.5px;
+}
+
+.tcq-region-status {
+  color: var(--tcq-muted);
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.tcq-region-status[data-kind="error"] {
+  color: #ffa4a7;
+}
+
+.tcq-region-status[data-kind="ok"] {
+  color: #8fe0b0;
+}
+
+.tcq-region-status[data-kind="busy"] {
+  color: var(--tcq-accent-soft);
+}
+
+.tcq-region-results {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 168px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+
+.tcq-region-empty {
+  color: var(--tcq-faint);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.tcq-region-empty.tcq-region-error {
+  color: #ffa4a7;
+}
+
+.tcq-region-row-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border: 1px solid var(--tcq-border);
+  border-radius: 8px;
+  background: var(--tcq-panel);
+}
+
+.tcq-region-quest {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.tcq-region-quest-name {
+  color: var(--tcq-title);
+  font-size: 10.5px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tcq-region-quest-meta {
+  color: var(--tcq-faint);
+  font-size: 9.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tcq-region-accept {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 10px;
+}
+
+.tcq-region-accept.is-accepted {
+  border-color: rgba(47, 191, 113, 0.3);
+  background: var(--tcq-green-faint);
+  color: #8fe0b0;
+  opacity: 1;
+}
+
+.tcq-region-run {
+  align-self: flex-start;
+}
+
+#tcq-widget.has-region .tcq-list {
+  max-height: 170px;
+}
+
+#tcq-widget.has-region .tcq-region-results {
+  max-height: 150px;
 }
 
 /* ---------- quest list ---------- */

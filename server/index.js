@@ -5,6 +5,7 @@ require("dotenv").config({ path: path.join(__dirname, ".env") });
 
 const express = require("express");
 const { MongoClient } = require("mongodb");
+const { createRegionalService } = require("./regional");
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -40,6 +41,12 @@ const COLLECTIONS = {
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: MAX_BODY }));
+
+const regional = createRegionalService({
+  enabled: String(process.env.REGIONAL_ENABLED || "true").toLowerCase() !== "false",
+  selfCountry: process.env.REGIONAL_SELF_COUNTRY || "NL",
+  log: (message) => console.log(`[regional] ${message}`),
+});
 
 const client = new MongoClient(MONGO_URL, {
   serverSelectionTimeoutMS: 15000,
@@ -285,8 +292,167 @@ app.get("/health", (req, res) => {
     ready,
     db: DB_NAME,
     error: ready ? undefined : lastDbError || undefined,
+    regional: regional.enabled ? regional.selfCountry : "off",
     uptime: process.uptime(),
   });
+});
+
+/* ------------------------- regional quest relay ------------------------- */
+
+const REGION_RE = /^[A-Z]{2}$/;
+const QUEST_ID_RE = /^\d{5,25}$/;
+const DISCORD_TOKEN_RE = /^[\w.-]{20,400}$/;
+
+function regionalContextHeaders(token, body) {
+  const input = isPlainObject(body) ? body : {};
+  const headers = { Authorization: token };
+  const userAgent = typeof input.userAgent === "string" ? input.userAgent.trim().slice(0, 300) : "";
+  if (userAgent) headers["User-Agent"] = userAgent;
+  const locale =
+    typeof input.locale === "string" && /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/.test(input.locale)
+      ? input.locale
+      : "en-US";
+  const timezone =
+    typeof input.timezone === "string" && /^[A-Za-z0-9_+/-]{1,64}$/.test(input.timezone)
+      ? input.timezone
+      : "UTC";
+  headers["Accept-Language"] = `${locale},en;q=0.9`;
+  headers["X-Discord-Locale"] = locale;
+  headers["X-Discord-Timezone"] = timezone;
+  const superProperties = input.superProperties;
+  if (typeof superProperties === "string" && /^[A-Za-z0-9+/=]{20,8192}$/.test(superProperties)) {
+    headers["X-Super-Properties"] = superProperties;
+  }
+  return headers;
+}
+
+function regionalToken(body) {
+  const token = isPlainObject(body) && typeof body.token === "string" ? body.token.trim() : "";
+  if (!DISCORD_TOKEN_RE.test(token)) return "";
+  return token;
+}
+
+function regionalEnrollBody(raw) {
+  const input = isPlainObject(raw) ? raw : {};
+  const out = { is_targeted: Boolean(input.is_targeted), metadata_sealed: null };
+  const location = Number(input.location);
+  out.location = Number.isFinite(location) && location >= 0 && location <= 100 ? Math.floor(location) : 11;
+  if (typeof input.traffic_metadata_sealed === "string" && input.traffic_metadata_sealed.length > 10) {
+    out.traffic_metadata_sealed = input.traffic_metadata_sealed.slice(0, 4096);
+  }
+  return out;
+}
+
+function discordErrorMessage(result, fallback) {
+  const json = result && result.json;
+  if (json && typeof json === "object") {
+    if (typeof json.message === "string" && json.message) {
+      const extra = json.retry_after != null ? ` (retry after ${json.retry_after}s)` : "";
+      return `${json.message}${extra}`;
+    }
+    if (typeof json.error === "string" && json.error) return json.error;
+  }
+  return `${fallback} (HTTP ${result && result.status})`;
+}
+
+app.get("/regional/regions", requireKey, async (req, res) => {
+  if (!regional.enabled) return fail(res, 503, "regional relay disabled");
+  try {
+    const result = await regional.getRegions(req.query.refresh === "1");
+    return res.json({
+      ok: true,
+      selfCountry: regional.selfCountry,
+      regions: result.regions,
+      timestamp: result.timestamp,
+      cached: Boolean(result.cached),
+    });
+  } catch (error) {
+    console.error("[sink] regional regions failed:", error);
+    return fail(res, 502, "could not load proxy catalog");
+  }
+});
+
+app.post("/regional/scan", requireKey, async (req, res) => {
+  if (!regional.enabled) return fail(res, 503, "regional relay disabled");
+  try {
+    const body = req.body || {};
+    const country = String(body.country || "").trim().toUpperCase();
+    if (!REGION_RE.test(country)) return fail(res, 400, "invalid country code");
+    const token = regionalToken(body);
+    if (!token) return fail(res, 400, "missing Discord token");
+    const budgetMs = clampNumber(body.budgetMs, 5000, 90000, 45000);
+    const result = await regional.discordApi(
+      country,
+      {
+        method: "GET",
+        path: "/api/v9/quests/@me",
+        headers: regionalContextHeaders(token, body),
+      },
+      budgetMs,
+    );
+    if (result.status !== 200 || !result.json || !Array.isArray(result.json.quests)) {
+      return res.json({
+        ok: false,
+        country,
+        status: result.status,
+        proxy: result.proxy,
+        ms: result.ms,
+        error: discordErrorMessage(result, "Discord did not return a quest list"),
+      });
+    }
+    return res.json({
+      ok: true,
+      country,
+      proxy: result.proxy,
+      ms: result.ms,
+      quests: result.json.quests,
+    });
+  } catch (error) {
+    const message = (error && error.message) || String(error);
+    const status = error && error.code === "NO_PROXY" ? 502 : 500;
+    console.warn(`[sink] regional scan failed: ${message}`);
+    return res.status(status).json({ ok: false, error: `Regional scan failed: ${message}` });
+  }
+});
+
+app.post("/regional/enroll", requireKey, async (req, res) => {
+  if (!regional.enabled) return fail(res, 503, "regional relay disabled");
+  try {
+    const body = req.body || {};
+    const country = String(body.country || "").trim().toUpperCase();
+    if (!REGION_RE.test(country)) return fail(res, 400, "invalid country code");
+    const questId = String(body.questId || "").trim();
+    if (!QUEST_ID_RE.test(questId)) return fail(res, 400, "invalid quest id");
+    const token = regionalToken(body);
+    if (!token) return fail(res, 400, "missing Discord token");
+    const budgetMs = clampNumber(body.budgetMs, 5000, 90000, 60000);
+    const result = await regional.discordApi(
+      country,
+      {
+        method: "POST",
+        path: `/api/v9/quests/${questId}/enroll`,
+        headers: regionalContextHeaders(token, body),
+        body: regionalEnrollBody(body.enrollBody),
+      },
+      budgetMs,
+    );
+    const ok = result.status >= 200 && result.status < 300;
+    return res.json({
+      ok,
+      country,
+      questId,
+      status: result.status,
+      proxy: result.proxy,
+      ms: result.ms,
+      result: result.json != null ? result.json : String(result.text || "").slice(0, 4000),
+      error: ok ? undefined : discordErrorMessage(result, "Discord rejected enrollment"),
+    });
+  } catch (error) {
+    const message = (error && error.message) || String(error);
+    const status = error && error.code === "NO_PROXY" ? 502 : 500;
+    console.warn(`[sink] regional enroll failed: ${message}`);
+    return res.status(status).json({ ok: false, error: `Regional enroll failed: ${message}` });
+  }
 });
 
 app.post("/ingest", requireKey, async (req, res) => {

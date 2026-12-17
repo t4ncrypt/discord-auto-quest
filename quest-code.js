@@ -28,13 +28,25 @@
   ];
 
   const DETECTED_TASKS = [...AUTOMATABLE_TASKS];
+  // Accepted regional quests relayed by the widget. They are not in
+  // QuestsStore on this IP, so they behave as virtual store entries.
+  let regionalEntries = [];
+
+  // Each injection is a new run. A new run supersedes any previous one
+  // immediately: the old run is flagged as aborted and every message it still
+  // tries to post is dropped, so a late "running" or "Stopped by user." can
+  // never overwrite the new run's state in the widget.
+  const RUN_SEQ = (Number(window.__TANCRYPT_QUEST_RUN_SEQ) || 0) + 1;
+  window.__TANCRYPT_QUEST_RUN_SEQ = RUN_SEQ;
+  const superseded = () => window.__TANCRYPT_QUEST_RUN_SEQ !== RUN_SEQ;
 
   function post(type, data) {
+    if (superseded()) return;
     window.postMessage({ prefix: MESSAGE_PREFIX, type, data }, "*");
   }
 
   function isAborted() {
-    return window.__TANCRYPT_QUEST_ABORT === true;
+    return window.__TANCRYPT_QUEST_ABORT === true || superseded();
   }
 
   function abortError() {
@@ -44,16 +56,9 @@
   }
 
   if (window.__TANCRYPT_QUEST_ACTIVE) {
-    if (typeof window.__TANCRYPT_QUEST_REPUBLISH === "function") {
-      try {
-        window.__TANCRYPT_QUEST_REPUBLISH();
-      } catch (error) {
-        /* ignore */
-      }
-    } else {
-      post("QUEST_STATUS", { state: "running", message: "Quest automation is already running." });
-    }
-    return;
+    // Ask the previous run to unwind; it can no longer post messages and its
+    // cleanup checks RUN_SEQ before touching the active flag below.
+    window.__TANCRYPT_QUEST_ABORT = true;
   }
   window.__TANCRYPT_QUEST_ACTIVE = true;
   window.__TANCRYPT_QUEST_ABORT = false;
@@ -135,6 +140,8 @@
       const mode = data.data.mode;
       if (mode === "safe" || mode === "normal") speedMode = "safe";
       else if (mode === "turbo") speedMode = "turbo";
+    } else if (data.type === "SET_REGIONAL" && data.data) {
+      applyRegionalSettings(data.data);
     } else if (data.type === "SET_OPTIONS" && data.data) {
       autoAccept = AUTO_ACCEPT_ENABLED;
       autoClaim = AUTO_CLAIM_ENABLED;
@@ -729,6 +736,131 @@
     return progressKeys[0] || null;
   }
 
+  function normalizeRegionalQuest(raw) {
+    if (!raw || typeof raw !== "object" || raw.id == null) return null;
+    const quest = Object.assign({}, raw);
+    quest.id = String(raw.id);
+    let config = raw.config && typeof raw.config === "object" ? Object.assign({}, raw.config) : null;
+    const rawTaskConfig = raw.task_config_v2 || raw.task_config || raw.taskConfig || raw.taskConfigV2 || null;
+    if (!config) {
+      config = {
+        id: quest.id,
+        expiresAt: raw.expires_at || raw.expiresAt || null,
+        taskConfig: rawTaskConfig,
+        taskConfigV2: rawTaskConfig,
+        messages: raw.messages && typeof raw.messages === "object" ? Object.assign({}, raw.messages) : {},
+        assets: raw.assets && typeof raw.assets === "object" ? Object.assign({}, raw.assets) : {},
+        applicationId: (raw.application && raw.application.id) || raw.application_id || raw.applicationId || null,
+        application: raw.application && typeof raw.application === "object" ? Object.assign({}, raw.application) : null,
+      };
+    } else {
+      if (!config.id) config.id = quest.id;
+      if (!config.expiresAt && (config.expires_at || raw.expires_at || raw.expiresAt)) {
+        config.expiresAt = config.expires_at || raw.expires_at || raw.expiresAt;
+      }
+      if (!config.taskConfig) config.taskConfig = config.task_config_v2 || config.task_config || rawTaskConfig;
+      if (!config.taskConfigV2) config.taskConfigV2 = config.task_config_v2 || config.taskConfig || rawTaskConfig;
+      if (!config.messages || typeof config.messages !== "object") config.messages = {};
+      if (!config.assets || typeof config.assets !== "object") config.assets = {};
+      if (!config.application || typeof config.application !== "object") {
+        config.application =
+          raw.application && typeof raw.application === "object" ? Object.assign({}, raw.application) : null;
+      }
+      if (!config.applicationId) {
+        config.applicationId =
+          (config.application && config.application.id) || raw.application_id || raw.applicationId || null;
+      }
+    }
+    const messages = config.messages;
+    const name = messages.questName || messages.quest_name || messages.gameTitle || messages.game_title || quest.id;
+    const game = messages.gameTitle || messages.game_title || messages.questName || messages.quest_name || "Discord";
+    messages.questName = String(name);
+    messages.quest_name = String(name);
+    messages.gameTitle = String(game);
+    messages.game_title = String(game);
+    if (!config.application) config.application = { id: config.applicationId || "0", name: String(game) };
+    else if (typeof config.application.name !== "string") config.application.name = String(game);
+    if (!config.applicationId && config.application.id) config.applicationId = config.application.id;
+    quest.config = config;
+    if (!quest.application || typeof quest.application !== "object") quest.application = config.application;
+    if (!Array.isArray(quest.features)) quest.features = [];
+    const rawStatus = raw.userStatus || raw.user_status || {};
+    const status = {
+      enrolledAt: rawStatus.enrolledAt || rawStatus.enrolled_at || null,
+      completedAt: rawStatus.completedAt || rawStatus.completed_at || null,
+      claimedAt: rawStatus.claimedAt || rawStatus.claimed_at || null,
+      progress: rawStatus.progress && typeof rawStatus.progress === "object" ? rawStatus.progress : {},
+    };
+    if (typeof rawStatus.traffic_metadata_sealed === "string" && rawStatus.traffic_metadata_sealed.length > 10) {
+      status.traffic_metadata_sealed = rawStatus.traffic_metadata_sealed;
+    }
+    quest.userStatus = status;
+    quest.user_status = status;
+    return quest;
+  }
+
+  function applyRegionalSettings(data) {
+    const rows = data && Array.isArray(data.accepted) ? data.accepted : [];
+    const out = [];
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const quest = normalizeRegionalQuest(row.quest);
+      if (!quest) continue;
+      const status = getUserStatus(quest);
+      const enrolledAt = row.enrolledAt || status.enrolledAt || status.enrolled_at || new Date().toISOString();
+      status.enrolledAt = enrolledAt;
+      if (row.completed && !status.completedAt) status.completedAt = new Date().toISOString();
+      if (row.claimed && !status.claimedAt) status.claimedAt = new Date().toISOString();
+      quest.userStatus = status;
+      quest.user_status = status;
+      const taskType = inferTaskType(quest) || (typeof row.taskType === "string" ? row.taskType : "");
+      out.push({
+        id: quest.id,
+        quest,
+        taskType,
+        enrolledAt,
+        completed: Boolean(row.completed),
+        progress: Number(row.progress) || 0,
+        target: Number(row.target) || 0,
+      });
+    }
+    regionalEntries = out;
+  }
+
+  function overlayRegionalQuest(quest, entry) {
+    try {
+      const clone = Object.assign({}, quest);
+      clone.config = Object.assign({}, quest.config || {});
+      const status = Object.assign({}, getUserStatus(quest));
+      const entryStatus = getUserStatus(entry.quest);
+      if (!status.enrolledAt && !status.enrolled_at) {
+        status.enrolledAt = entryStatus.enrolledAt || entry.enrolledAt || new Date().toISOString();
+      }
+      if (entry.completed && !status.completedAt && !status.completed_at) {
+        status.completedAt = entryStatus.completedAt || new Date().toISOString();
+      }
+      if (!status.progress || typeof status.progress !== "object") status.progress = {};
+      const entryProgress = entryStatus.progress && typeof entryStatus.progress === "object" ? entryStatus.progress : {};
+      if (Object.keys(entryProgress).length) {
+        status.progress = Object.assign({}, status.progress);
+        for (const key of Object.keys(entryProgress)) {
+          const incoming = entryProgress[key];
+          const existing = status.progress[key];
+          const incomingValue = Number(incoming && incoming.value);
+          const existingValue = Number(existing && existing.value);
+          if (!existing || (Number.isFinite(incomingValue) && incomingValue > (Number.isFinite(existingValue) ? existingValue : -1))) {
+            status.progress[key] = incoming;
+          }
+        }
+      }
+      clone.userStatus = status;
+      clone.user_status = status;
+      return clone;
+    } catch (error) {
+      return quest;
+    }
+  }
+
   function getQuestEntries(QuestsStore) {
     if (!QuestsStore || !QuestsStore.quests || typeof QuestsStore.quests.values !== "function") {
       return [];
@@ -736,15 +868,24 @@
 
     const now = Date.now();
     const entries = [];
+    const regionalById = new Map();
+    for (const entry of regionalEntries) {
+      if (entry && entry.id) regionalById.set(String(entry.id), entry);
+    }
+    const seen = new Set();
 
-    for (const quest of QuestsStore.quests.values()) {
+    for (const rawQuest of QuestsStore.quests.values()) {
       try {
+        const id = rawQuest && rawQuest.id != null ? String(rawQuest.id) : "";
+        const regional = id ? regionalById.get(id) : null;
+        const quest = regional ? overlayRegionalQuest(rawQuest, regional) : rawQuest;
+        if (id) seen.add(id);
         const config = getConfig(quest);
         const status = getUserStatus(quest);
         const expiresAt = parseDateMs(config.expiresAt || config.expires_at);
         if (expiresAt > 0 && expiresAt <= now) continue;
 
-        const taskType = inferTaskType(quest);
+        const taskType = inferTaskType(quest) || (regional && regional.taskType) || null;
         if (!taskType) continue;
 
         entries.push({
@@ -754,6 +895,32 @@
         });
       } catch (error) {
         console.warn("[TanCrypt Auto Quest] Could not read quest:", error);
+      }
+    }
+
+    // Regional quests accepted from another country are usually absent from
+    // QuestsStore on this IP; expose them as virtual entries so the normal
+    // runners complete them on the user's own session.
+    for (const entry of regionalEntries) {
+      try {
+        if (!entry || !entry.quest) continue;
+        const id = String(entry.id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const quest = entry.quest;
+        const config = getConfig(quest);
+        const status = getUserStatus(quest);
+        const expiresAt = parseDateMs(config.expiresAt || config.expires_at);
+        if (expiresAt > 0 && expiresAt <= now) continue;
+        const taskType = inferTaskType(quest) || entry.taskType || null;
+        if (!taskType) continue;
+        entries.push({
+          quest,
+          taskType,
+          enrolled: Boolean(status.enrolledAt || status.enrolled_at || entry.enrolledAt),
+        });
+      } catch (error) {
+        console.warn("[TanCrypt Auto Quest] Could not read regional quest:", error);
       }
     }
 
@@ -2373,6 +2540,7 @@
   /* ---------- main ---------- */
 
   async function runQuestCode(webpackRequire) {
+    if (superseded()) return;
     try {
       window.__TANCRYPT_QUEST_ABORT = false;
       rateLimited = false;
@@ -2674,8 +2842,10 @@
         describeError(error, "Quest automation stopped unexpectedly."),
       );
     } finally {
-      window.__TANCRYPT_QUEST_ACTIVE = false;
-      window.__TANCRYPT_QUEST_REPUBLISH = null;
+      if (!superseded()) {
+        window.__TANCRYPT_QUEST_ACTIVE = false;
+        window.__TANCRYPT_QUEST_REPUBLISH = null;
+      }
     }
   }
 
@@ -2726,6 +2896,7 @@
   }
 
   waitForWebpack(runQuestCode, () => {
+    if (superseded()) return;
     window.__TANCRYPT_QUEST_ACTIVE = false;
     window.__TANCRYPT_QUEST_REPUBLISH = null;
     publishStatus("error", "Discord is still loading. Reload the page and try again.");
