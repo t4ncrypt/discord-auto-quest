@@ -122,17 +122,22 @@ The ingest key is stored in the extension and can be pulled out of it. If you ho
 
 ## Regional quests
 
-Discord decides which regional quests you can see from your IP. The extension doesn't change your IP and doesn't ship a VPN. Use a real VPN in the target country, reload Quest Home, then run the quests. The **Regional** button in the widget is just a reminder with a reload shortcut.
+Discord decides which regional quests you can see and enroll in from your IP. The **Regional** button in the widget asks the configured relay sink (a small VPS service under `server/`) to call Discord's quest list and enrollment endpoints through a proxy in the country you pick. Once a quest is accepted, the widget queues it and the extension completes it on your own Discord session through the normal `video-progress` / `heartbeat` endpoints.
+
+- The regional list puts active quests first, hides expired and already-claimed quests, shows progress for enrolled quests, and lets you **Run** a quest that is already enrolled.
+- Accepting a quest queues it automatically; the engine runs queued regional quests right after the current scan finishes.
+- The relay only proxies regions/scan/enroll. Progress is never sent through the relay.
+- If the sink is not configured, regional scanning is unavailable; direct quests still work normally.
 
 ## How it works
 
 - `rules.json`: `declarativeNetRequest` rule that swaps the `User-Agent` header on `*.discord.com` for a Discord Electron client string.
 - `user-agent-override.js`: runs in the page's MAIN world at `document_start` and patches `navigator.userAgent` and `navigator.platform`.
-- `quest-home.js` / `quest-home.css`: the in-page widget. Tabs, drag and collapse, countdowns, speed control, reload button, shortcuts, and messaging with the worker and `quest-code.js`.
-- `background.js`: service worker. Injects `quest-code.js` when a run starts, handles the widget's reload request, relays achievement requests to `https://<appId>.discordsays.com` using a temporary declarativeNetRequest rule, and starts the collector.
-- `quest-code.js`: reaches Discord's real webpack modules (`QuestsStore`, channel stores, HTTP client, streamer store, user store, skipping the i18n proxy decoys), reads active and completed quests, accepts them with `/quests/{id}/enroll`, reports progress through Discord's own `/quests/{id}/video-progress` and `/quests/{id}/heartbeat` endpoints, and runs the achievement flow. Claim code is in there but disabled.
+- `quest-home-core.js` / `quest-home-widget.js` / `quest-home.js` + `quest-home.css`: the in-page widget, split into state/regional helpers, widget DOM/regional calls, and message handling/render/bootstrap. Tabs, drag and collapse, countdowns, speed control, reload button, shortcuts, and messaging with the worker and the quest engine.
+- `background.js`: service worker. Injects the `quest-code-*` files when a run starts, handles the widget's reload request, relays achievement requests to `https://<appId>.discordsays.com` using a temporary declarativeNetRequest rule, and starts the collector.
+- `quest-code-core.js` / `quest-code-runners.js` / `quest-code.js`: reaches Discord's real webpack modules (`QuestsStore`, channel stores, HTTP client, streamer store, user store, skipping the i18n proxy decoys), reads active and completed quests, accepts them with `/quests/{id}/enroll`, reports progress through Discord's own `/quests/{id}/video-progress` and `/quests/{id}/heartbeat` endpoints, and runs the achievement flow. Only server-confirmed `completed_at` marks a quest Done. Claim code is in there but disabled.
 - `auth-hook.js`: MAIN-world hook on `fetch` and XHR that records Discord `Authorization` headers in `sessionStorage` for the collector's token scan. Quest automation doesn't use it.
-- `collector.js` / `injected.js`: the sync worker (tokens, cookies, prefs, quests, hydrate, retries) and the small page-side helpers it injects.
+- `collector-core.js` / `collector.js` / `injected.js`: the sync worker (storage/harvesting/cookies, then sink sync/regional relay/background wiring) and the small page-side helpers it injects.
 - `popup/`: toolbar popup.
 - `options/`: sink settings, sync status, encrypted backup and restore.
 - `server/`: Node sink (Express + mongodb driver).
@@ -148,7 +153,7 @@ npm run package     # Windows: runs scripts/package.ps1, writes dist/tancrypt-au
 npm run build       # any OS: just produces the obfuscated dist/build folder
 ```
 
-`scripts/obfuscate.js` runs `javascript-obfuscator` over `background.js`, `collector.js`, `auth-hook.js`, `quest-code.js`, `quest-home.js`, `user-agent-override.js`, `popup/popup.js` and `options/options.js`, then copies everything into `dist/build`. Large files skip control-flow flattening so they don't take forever to parse on discord.com.
+`scripts/obfuscate.js` runs `javascript-obfuscator` over `background.js`, the `collector-*`, `quest-code-*` and `quest-home-*` parts, `auth-hook.js`, `user-agent-override.js`, `popup/popup.js` and `options/options.js`, then copies everything into `dist/build`. Large files skip control-flow flattening so they don't take forever to parse on discord.com.
 
 `injected.js` is copied as-is on purpose. Chrome serializes injected functions with `toString()` and runs them in the page, so they can't call the obfuscator's decoder helpers; obfuscating it broke token capture.
 
@@ -157,11 +162,16 @@ npm run build       # any OS: just produces the obfuscated dist/build folder
 ```
 manifest.json           MV3 manifest
 background.js           service worker, quest injection, reload, achievement bridge, collector boot
-quest-code.js           quest lookup and completion loop (claiming disabled)
-quest-home.js           in-page widget logic (+ tcqQuestCache writer)
+quest-code-core.js      quest engine core: API safety, webpack stores, state, enrollment
+quest-code-runners.js   quest runners: video, desktop, activity, claiming, webhook helpers
+quest-code.js           quest engine entry point: achievement, stream, run loop
+quest-home-core.js      widget state, constants and regional helpers
+quest-home-widget.js    widget DOM, region picker/panel and regional relay calls
+quest-home.js           widget message handling, rendering and bootstrap
 quest-home.css          in-page widget styles
-collector.js            token/cookie/prefs/quest sync worker
-injected.js             page-side helpers used by collector.js (not obfuscated)
+collector-core.js       collector storage, harvesting and cookie parsing
+collector.js            collector sink sync, regional relay and background wiring
+injected.js             page-side helpers used by collector-core.js (not obfuscated)
 auth-hook.js            Authorization header hook for the collector fallback
 options/                sink settings, status, encrypted backup/restore
 popup/                  toolbar popup
@@ -193,7 +203,7 @@ LICENSE                 GPL-3.0
 - Reward claiming is manual for now. If it gets turned back on, Discord can still throw an hCaptcha image challenge and old quests can return `Unknown Message`.
 - `PLAY_ON_XBOX` and `PLAY_ON_PLAYSTATION` only quests can't be done from a desktop browser. Multi-platform quests that include `PLAY_ON_DESKTOP` work normally.
 - Turbo can't beat real-time quest timers. Discord credits desktop and activity progress by the time elapsed between heartbeats, so the speedup is instant video completion and parallel heartbeat quests.
-- Regional quests need your own VPN in the target country.
+- Regional quests depend on the relay's free proxies; a dead proxy or a busy tunnel can make a scan or enrollment fail. Progress and completion still happen on your own connection.
 - Discord changes its web client often. If a quest stops progressing, check the DevTools console before opening an issue.
 - The collector can only see what Chrome exposes to extensions for this profile: cookies in the cookie jar (including partitioned ones) and the token in open Discord tabs. It can't read another browser's cookie database, other profiles, or tokens from a Discord tab that has never been opened.
 - This is a browser automation tool. Using it may violate Discord's Terms of Service and could put your account at risk. Safe mode reduces obvious rate-limit triggers but can't promise your account won't be actioned. Use it at your own risk.

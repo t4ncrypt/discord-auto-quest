@@ -1,4 +1,4 @@
-importScripts('injected.js', 'collector.js');
+importScripts('injected.js', 'collector-core.js', 'collector.js');
 try {
   globalThis.TCQCollector.init();
 } catch (error) {
@@ -202,7 +202,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     chrome.scripting
       .executeScript({
         target: { tabId: sender.tab.id },
-        files: ['version.js', 'quest-code.js'],
+        files: [
+          'version.js',
+          'quest-code-core.js',
+          'quest-code-runners.js',
+          'quest-code.js',
+        ],
         world: 'MAIN',
       })
       .then(() => {
