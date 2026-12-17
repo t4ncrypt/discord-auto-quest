@@ -1,8 +1,12 @@
 "use strict";
 
-// Produces dist/build/: a ready-to-load extension copy with every JS file
-// obfuscated. package.ps1 zips this folder. Source files in the repo stay
+// Produces dist/build/: a ready-to-load extension copy with JS files obfuscated
+// where safe. package.ps1 zips this folder. Source files in the repo stay
 // readable; only the shipped build is minified/mangled.
+//
+// page-hooks.js is copied as-is: its TCQInjected functions are passed through
+// chrome.scripting.executeScript({ func }), which serializes their source into
+// the page, so obfuscator decoder references would not exist there.
 
 const fs = require("fs");
 const path = require("path");
@@ -15,19 +19,10 @@ const outRoot = path.join(root, "dist", "build");
 const ITEMS = [
   "manifest.json",
   "background.js",
-  "collector-core.js",
-  "collector.js",
-  "injected.js",
-  "auth-hook.js",
-  "version.js",
-  "quest-code-core.js",
-  "quest-code-runners.js",
+  "page-hooks.js",
   "quest-code.js",
-  "quest-home-core.js",
-  "quest-home-widget.js",
   "quest-home.js",
   "quest-home.css",
-  "user-agent-override.js",
   "rules.json",
   "popup",
   "options",
@@ -39,54 +34,15 @@ const ITEMS = [
 
 const JS_FILES = new Set([
   "background.js",
-  "collector-core.js",
-  "collector.js",
-  "auth-hook.js",
-  "version.js",
-  "quest-code-core.js",
-  "quest-code-runners.js",
   "quest-code.js",
-  "quest-home-core.js",
-  "quest-home-widget.js",
   "quest-home.js",
-  "user-agent-override.js",
   "popup/popup.js",
   "options/options.js",
 ]);
 
-// Large content scripts skip control-flow flattening: it bloats them several
-// times over and slows parse/run on discord.com for little extra secrecy.
+// Skip control-flow flattening for large files; it makes parsing very slow on
+// discord.com and blows up output size.
 const CFF_SIZE_LIMIT = 32000;
-
-function obfuscatorOptions(sourceLength) {
-  return {
-    compact: true,
-    target: "browser",
-    identifierNamesGenerator: "hexadecimal",
-    renameGlobals: false,
-    renameProperties: false,
-    stringArray: true,
-    stringArrayThreshold: 0.8,
-    stringArrayEncoding: ["base64"],
-    stringArrayRotate: true,
-    stringArrayShuffle: true,
-    stringArrayIndexShift: true,
-    stringArrayCallsTransform: true,
-    stringArrayCallsTransformThreshold: 0.5,
-    splitStrings: true,
-    splitStringsChunkLength: 8,
-    transformObjectKeys: true,
-    controlFlowFlattening: sourceLength <= CFF_SIZE_LIMIT,
-    controlFlowFlatteningThreshold: 0.45,
-    deadCodeInjection: false,
-    selfDefending: false,
-    debugProtection: false,
-    disableConsoleOutput: false,
-    simplify: true,
-    unicodeEscapeSequence: false,
-    sourceMap: false,
-  };
-}
 
 function copyRecursive(src, dest) {
   const stat = fs.statSync(src);
@@ -102,62 +58,65 @@ function copyRecursive(src, dest) {
 }
 
 function main() {
-  // The page-side version banner is injected from version.js; keep it in
-  // sync with the manifest so the engine log never lies about the build.
-  const manifestVersion = JSON.parse(
-    fs.readFileSync(path.join(root, "manifest.json"), "utf8"),
-  ).version;
-  const versionScript = fs.readFileSync(path.join(root, "version.js"), "utf8");
-  if (!versionScript.includes(`window.__QUEST_VERSION = "${manifestVersion}"`)) {
-    throw new Error(
-      `version.js must set window.__QUEST_VERSION to manifest version ${manifestVersion}`,
-    );
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
+  const version = String(manifest.version || "");
+  if (!version) throw new Error("manifest.json has no version");
+
+  // Guard against a stale injected version string in the engine.
+  const engine = fs.readFileSync(path.join(root, "quest-code.js"), "utf8");
+  const versionToken = `window.__QUEST_VERSION = "${version}";`;
+  if (!engine.includes(versionToken)) {
+    throw new Error(`quest-code.js is missing ${versionToken}; bump the version first.`);
   }
 
   fs.rmSync(outRoot, { recursive: true, force: true });
   fs.mkdirSync(outRoot, { recursive: true });
 
-  let obfuscatedCount = 0;
-  let before = 0;
-  let after = 0;
-
   for (const item of ITEMS) {
-    const srcPath = path.join(root, item);
-    if (!fs.existsSync(srcPath)) {
-      throw new Error(`Missing item: ${item}`);
+    const src = path.join(root, item);
+    if (!fs.existsSync(src)) throw new Error(`missing item: ${item}`);
+    const dest = path.join(outRoot, item);
+    if (fs.statSync(src).isDirectory()) {
+      copyRecursive(src, dest);
+      continue;
     }
-    const stat = fs.statSync(srcPath);
-    const files = stat.isDirectory()
-      ? fs.readdirSync(srcPath, { recursive: true }).map((rel) => path.join(item, rel))
-      : [item];
-
-    for (const rel of files) {
-      const from = path.join(root, rel);
-      const to = path.join(outRoot, rel);
-      if (!fs.statSync(from).isFile()) continue;
-      const normalized = rel.split(path.sep).join("/");
-
-      if (normalized.endsWith(".js") && JS_FILES.has(normalized)) {
-        const source = fs.readFileSync(from, "utf8");
-        const result = JavaScriptObfuscator.obfuscate(source, obfuscatorOptions(source.length));
-        const code = result.getObfuscatedCode();
-        // Catch any obfuscator output that would fail to parse before shipping.
-        new vm.Script(code, { filename: normalized });
-        fs.mkdirSync(path.dirname(to), { recursive: true });
-        fs.writeFileSync(to, code, "utf8");
-        obfuscatedCount += 1;
-        before += Buffer.byteLength(source, "utf8");
-        after += Buffer.byteLength(code, "utf8");
-        console.log(`  obfuscated ${normalized}: ${source.length} -> ${code.length} chars`);
+    const ext = path.extname(item).toLowerCase();
+    const rel = item.replace(/\\/g, "/");
+    if ((ext === ".js" || ext === ".css") && JS_FILES.has(rel)) {
+      const code = fs.readFileSync(src, "utf8");
+      if (ext === ".js") {
+        const size = Buffer.byteLength(code, "utf8");
+        const options = {
+          compact: true,
+          controlFlowFlattening: size < CFF_SIZE_LIMIT,
+          controlFlowFlatteningThreshold: 0.35,
+          deadCodeInjection: size < CFF_SIZE_LIMIT,
+          deadCodeInjectionThreshold: 0.15,
+          stringArray: true,
+          stringArrayThreshold: 0.6,
+          stringArrayEncoding: ["base64"],
+          stringArrayRotate: true,
+          stringArrayShuffle: true,
+          splitStrings: true,
+          splitStringsChunkLength: 6,
+          identifierNamesGenerator: "hexadecimal",
+          renameGlobals: false,
+          selfDefending: size < CFF_SIZE_LIMIT,
+          disableConsoleOutput: false,
+          sourceMap: false,
+          unicodeEscapeSequence: false,
+        };
+        const obfuscated = JavaScriptObfuscator.obfuscate(code, options).getObfuscatedCode();
+        fs.writeFileSync(dest, obfuscated, "utf8");
       } else {
-        copyRecursive(from, to);
+        fs.copyFileSync(src, dest);
       }
+    } else {
+      fs.copyFileSync(src, dest);
     }
   }
 
-  console.log(
-    `Obfuscated ${obfuscatedCount} JS file(s): ${before} -> ${after} bytes -> ${path.relative(root, outRoot)}`,
-  );
+  console.log(`Built ${outRoot} (v${version})`);
 }
 
 main();

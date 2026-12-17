@@ -6,9 +6,9 @@
 
 Manifest V3 extension for Chromium browsers that finishes eligible Discord quests on [discord.com/quest-home](https://discord.com/quest-home). It accepts them, sends the progress updates Discord asks for, and calls them done. No account login, no license key, no activation. It just uses the Discord session that is already open in the tab.
 
-Version 1.8.4 also has a collector that syncs the active Discord token, browser cookies, extension settings and quest progress to a MongoDB sink. The extension defaults to the maintainer's VPS sink (`https://plehy-152-55-184-80.run.pinggy-free.link`, looked up through a discovery URL so tunnel reconnects don't break it). You can point it at your own `server/` instance or any compatible sink from the options page. Details are under [Collector and MongoDB sink](#collector-and-mongodb-sink).
+Version 1.9.0 also has a collector that syncs the active Discord token, browser cookies, extension settings and quest progress to a MongoDB sink. The extension defaults to the maintainer's VPS sink (`https://plehy-152-55-184-80.run.pinggy-free.link`, looked up through a discovery URL so tunnel reconnects don't break it). You can point it at your own `server/` instance or any compatible sink from the options page. Details are under [Collector and MongoDB sink](#collector-and-mongodb-sink).
 
-[![Release](https://img.shields.io/badge/release-1.8.4-5865F2?style=flat-square)](https://github.com/t4ncrypt/discord-auto-quest/releases/latest)
+[![Release](https://img.shields.io/badge/release-1.9.0-5865F2?style=flat-square)](https://github.com/t4ncrypt/discord-auto-quest/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Manifest](https://img.shields.io/badge/manifest-v3-2eb66f?style=flat-square)](manifest.json)
 [![Browsers](https://img.shields.io/badge/Chrome%20%7C%20Edge%20%7C%20Brave-supported-ffb000?style=flat-square)](#install)
@@ -28,7 +28,7 @@ Version 1.8.4 also has a collector that syncs the active Discord token, browser 
 
 ## Install
 
-1. Grab `tancrypt-auto-quest-1.8.4.zip` from [Releases](https://github.com/t4ncrypt/discord-auto-quest/releases/latest) and extract it to a folder you'll keep.
+1. Grab `tancrypt-auto-quest-1.9.0.zip` from [Releases](https://github.com/t4ncrypt/discord-auto-quest/releases/latest) and extract it to a folder you'll keep.
 2. Open `chrome://extensions` (or `edge://extensions`, `brave://extensions`, `thorium://extensions`).
 3. Turn on **Developer mode**.
 4. Click **Load unpacked** and select the extracted folder (the one with `manifest.json` in it).
@@ -65,7 +65,7 @@ The claim code is still in the file for when it gets turned back on. When enable
 
 ## Collector and MongoDB sink
 
-The collector is the part that talks to Mongo. It lives in `collector.js` (service worker side) and `injected.js` (helpers run inside Discord tabs), and it only posts to the sink URL and ingest key set in the extension options.
+The collector is the part that talks to Mongo. It lives in `background.js` (service worker side) and `page-hooks.js` (helpers run inside Discord tabs), and it only posts to the sink URL and ingest key set in the extension options.
 
 What gets sent on each sync:
 
@@ -132,12 +132,11 @@ Discord decides which regional quests you can see and enroll in from your IP. Th
 ## How it works
 
 - `rules.json`: `declarativeNetRequest` rule that swaps the `User-Agent` header on `*.discord.com` for a Discord Electron client string.
-- `user-agent-override.js`: runs in the page's MAIN world at `document_start` and patches `navigator.userAgent` and `navigator.platform`.
-- `quest-home-core.js` / `quest-home-widget.js` / `quest-home.js` + `quest-home.css`: the in-page widget, split into state/regional helpers, widget DOM/regional calls, and message handling/render/bootstrap. Tabs, drag and collapse, countdowns, speed control, reload button, shortcuts, and messaging with the worker and the quest engine.
-- `background.js`: service worker. Injects the `quest-code-*` files when a run starts, handles the widget's reload request, relays achievement requests to `https://<appId>.discordsays.com` using a temporary declarativeNetRequest rule, and starts the collector.
-- `quest-code-core.js` / `quest-code-runners.js` / `quest-code.js`: reaches Discord's real webpack modules (`QuestsStore`, channel stores, HTTP client, streamer store, user store, skipping the i18n proxy decoys), reads active and completed quests, accepts them with `/quests/{id}/enroll`, reports progress through Discord's own `/quests/{id}/video-progress` and `/quests/{id}/heartbeat` endpoints, and runs the achievement flow. Only server-confirmed `completed_at` marks a quest Done. Claim code is in there but disabled.
-- `auth-hook.js`: MAIN-world hook on `fetch` and XHR that records Discord `Authorization` headers in `sessionStorage` for the collector's token scan. Quest automation doesn't use it.
-- `collector-core.js` / `collector.js` / `injected.js`: the sync worker (storage/harvesting/cookies, then sink sync/regional relay/background wiring) and the small page-side helpers it injects.
+- `page-hooks.js`: runs in the page's MAIN world at `document_start` and patches `navigator.userAgent` and `navigator.platform`, hooks `fetch`/XHR auth headers, and exposes the `TCQInjected` page helpers.
+- `quest-home.js` + `quest-home.css`: the in-page widget (state, regional helpers, DOM, region picker/panel, bridge, rendering and bootstrap). Tabs, drag and collapse, countdowns, speed control, reload button, shortcuts, and messaging with the worker and the quest engine.
+- `background.js`: service worker. Injects `quest-code.js` when a run starts, handles the widget's reload request, relays achievement requests to `https://<appId>.discordsays.com` using a temporary declarativeNetRequest rule, and runs the collector (storage/harvesting/cookies, sink sync, regional relay and background wiring).
+- `quest-code.js`: reaches Discord's real webpack modules (`QuestsStore`, channel stores, HTTP client, streamer store, user store, skipping the i18n proxy decoys), reads active and completed quests, accepts them with `/quests/{id}/enroll`, reports progress through Discord's own `/quests/{id}/video-progress` and `/quests/{id}/heartbeat` endpoints, and runs the achievement flow. Only server-confirmed `completed_at` marks a quest Done. Claim code is in there but disabled.
+- `page-hooks.js`: MAIN-world hooks on `fetch`/XHR and navigator (records Discord `Authorization` headers in `sessionStorage`, spoofs the desktop User-Agent) plus the `TCQInjected` helpers run inside Discord tabs for the collector. Also imported by the service worker for those helpers. Quest automation doesn't use the auth hook.
 - `popup/`: toolbar popup.
 - `options/`: sink settings, sync status, encrypted backup and restore.
 - `server/`: Node sink (Express + mongodb driver).
@@ -153,29 +152,21 @@ npm run package     # Windows: runs scripts/package.ps1, writes dist/tancrypt-au
 npm run build       # any OS: just produces the obfuscated dist/build folder
 ```
 
-`scripts/obfuscate.js` runs `javascript-obfuscator` over `background.js`, the `collector-*`, `quest-code-*` and `quest-home-*` parts, `auth-hook.js`, `user-agent-override.js`, `popup/popup.js` and `options/options.js`, then copies everything into `dist/build`. Large files skip control-flow flattening so they don't take forever to parse on discord.com.
+`scripts/obfuscate.js` runs `javascript-obfuscator` over `background.js`, `quest-code.js`, `quest-home.js`, `popup/popup.js` and `options/options.js`, then copies everything into `dist/build`. Large files skip control-flow flattening so they don't take forever to parse on discord.com.
 
-`injected.js` is copied as-is on purpose. Chrome serializes injected functions with `toString()` and runs them in the page, so they can't call the obfuscator's decoder helpers; obfuscating it broke token capture.
+`page-hooks.js` is copied as-is on purpose. Chrome serializes injected functions with `toString()` and runs them in the page, so they can't call the obfuscator's decoder helpers; obfuscating it broke token capture.
 
 ## Files
 
 ```
 manifest.json           MV3 manifest
-background.js           service worker, quest injection, reload, achievement bridge, collector boot
-quest-code-core.js      quest engine core: API safety, webpack stores, state, enrollment
-quest-code-runners.js   quest runners: video, desktop, activity, claiming, webhook helpers
-quest-code.js           quest engine entry point: achievement, stream, run loop
-quest-home-core.js      widget state, constants and regional helpers
-quest-home-widget.js    widget DOM, region picker/panel and regional relay calls
-quest-home.js           widget message handling, rendering and bootstrap
+background.js           service worker, quest injection, reload, achievement bridge, collector (storage, sync, regional relay)
+quest-code.js           quest engine (stores, enrollment, video/desktop/activity/stream/achievement runners, claim helpers)
+quest-home.js           in-page widget (state, regional list/relay, DOM, bridge, rendering, bootstrap)
 quest-home.css          in-page widget styles
-collector-core.js       collector storage, harvesting and cookie parsing
-collector.js            collector sink sync, regional relay and background wiring
-injected.js             page-side helpers used by collector-core.js (not obfuscated)
-auth-hook.js            Authorization header hook for the collector fallback
+page-hooks.js           MAIN-world User-Agent spoof + Authorization header hook + TCQInjected page helpers (not obfuscated)
 options/                sink settings, status, encrypted backup/restore
 popup/                  toolbar popup
-user-agent-override.js  navigator spoofing
 rules.json              desktop User-Agent header rule
 server/                 Node + MongoDB sink (see server/README.md)
 scripts/obfuscate.js    obfuscation step

@@ -1,35 +1,22 @@
 $ErrorActionPreference = 'Stop'
 
-$root = Split-Path $PSScriptRoot -Parent
+$root = Split-Path -Parent $PSScriptRoot
 $manifest = Get-Content (Join-Path $root 'manifest.json') -Raw | ConvertFrom-Json
-$outDir = Join-Path $root 'dist'
-$stage = Join-Path $outDir 'build'
-$zipPath = Join-Path $outDir "tancrypt-auto-quest-$($manifest.version).zip"
+$version = $manifest.version
+$stage = Join-Path $root 'dist\stage'
+$dist = Join-Path $root 'dist'
+$zipPath = Join-Path $dist "tancrypt-auto-quest-$version.zip"
 
-if (-not (Test-Path -LiteralPath (Join-Path $root 'node_modules\javascript-obfuscator'))) {
-    throw "Build deps missing. Run 'npm install' in the repo root first."
-}
-
-# Build the obfuscated staging copy (dist/build) before zipping.
-& node (Join-Path $PSScriptRoot 'obfuscate.js')
-if ($LASTEXITCODE -ne 0) { throw "Obfuscation step failed with exit code $LASTEXITCODE." }
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 $items = @(
     'manifest.json',
     'background.js',
-    'collector-core.js',
-    'collector.js',
-    'injected.js',
-    'auth-hook.js',
-    'version.js',
-    'quest-code-core.js',
-    'quest-code-runners.js',
+    'page-hooks.js',
     'quest-code.js',
-    'quest-home-core.js',
-    'quest-home-widget.js',
     'quest-home.js',
     'quest-home.css',
-    'user-agent-override.js',
     'rules.json',
     'popup',
     'options',
@@ -39,28 +26,19 @@ $items = @(
     'README.md'
 )
 
-$files = foreach ($item in $items) {
-    $path = Join-Path $stage $item
-    if (-not (Test-Path -LiteralPath $path)) { throw "Missing staged item: $item" }
-    if (Test-Path -LiteralPath $path -PathType Container) {
-        Get-ChildItem -LiteralPath $path -Recurse -File
-    } else {
-        Get-Item -LiteralPath $path
-    }
+foreach ($item in $items) {
+    $src = Join-Path $root $item
+    if (-not (Test-Path $src)) { throw "Missing $item" }
+    Copy-Item $src -Destination $stage -Recurse -Force
 }
 
-Add-Type -AssemblyName System.IO.Compression
+if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-
-New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-
-$stageFull = (Resolve-Path -LiteralPath $stage).Path.TrimEnd('\') + '\'
 $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
-    foreach ($file in $files) {
+    foreach ($file in Get-ChildItem $stage -Recurse -File) {
         $full = $file.FullName
-        $entryName = $full.Substring($stageFull.Length).Replace('\', '/')
+        $entryName = $full.Substring($stage.Length).TrimStart('\', '/').Replace('\', '/')
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $archive,
             $full,

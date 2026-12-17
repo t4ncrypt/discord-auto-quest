@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TanCrypt Auto Quest",
-  "version": "1.8.7",
+  "version": "1.9.0",
   "description": "Automatically completes Discord quests in your browser. Free and open source. Built by TanCrypt.",
   "minimum_chrome_version": "111",
   "icons": {
@@ -61,8 +61,6 @@
         "quest-home.css"
       ],
       "js": [
-        "quest-home-core.js",
-        "quest-home-widget.js",
         "quest-home.js"
       ],
       "run_at": "document_idle"
@@ -74,8 +72,7 @@
         "https://ptb.discord.com/*"
       ],
       "js": [
-        "user-agent-override.js",
-        "auth-hook.js"
+        "page-hooks.js"
       ],
       "run_at": "document_start",
       "world": "MAIN"
